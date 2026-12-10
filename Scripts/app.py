@@ -452,9 +452,11 @@ def load_data():
             loading_complete = True
             return False
 
-        # Try loading ML models
-        if os.getenv('LOW_MEMORY', '').lower() == 'true':
-            print('[INFO] LOW_MEMORY mode is active. Skipping ML model loading.')
+        # Try loading ML models (auto-enable LOW_MEMORY on Render 512MB tier unless explicitly disabled)
+        low_mem_env = os.getenv('LOW_MEMORY', '').lower()
+        is_render = os.getenv('RENDER', '').lower() == 'true'
+        if low_mem_env == 'true' or (is_render and low_mem_env != 'false'):
+            print('[INFO] LOW_MEMORY mode is active. Skipping ML model loading (using keyword search + recency ranking).')
             model = None
             index = None
         else:
@@ -582,7 +584,7 @@ def basic_search(query: str, top_k: int = 6) -> list:
     query_words = [w for w in re.split(r'\W+', query_lower) if len(w) > 1]
 
     if not query_words:
-        return notices[:top_k]
+        return [_notice_to_dict(n) for n in notices[:top_k]]
 
     # Generate search terms including singular forms for plurals to prevent mismatch (e.g., 'fees' matching 'fee')
     search_words = set(query_words)
