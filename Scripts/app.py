@@ -13,6 +13,7 @@ import json
 import threading
 import re
 import random
+from datetime import datetime
 
 try:
     import requests
@@ -145,12 +146,17 @@ WEBSITE_LINKS = [
 
 
 def find_official_websites(message: str) -> list:
-    """Return official website links for known DBGI pages mentioned in the message."""
+    """Return official website links only when the user explicitly asks for a site/link/URL."""
     text = message.strip().lower()
-    
-    # Only trigger if the user explicitly asks for a link, URL, site, or website
-    has_website_intent = any(keyword in text for keyword in WEBSITE_QUERY_KEYWORDS) or any(kw in text for kw in ['website', 'link', 'url', 'site', 'page', 'portal'])
-    
+
+    # Do not hijack substantive questions (e.g., 'exam form on portal', 'scholarship link details')
+    if any(w in text for w in ('exam', 'schedule', 'date sheet', 'practical', 'result', 'fee', 'syllabus', 'quantum', 'pyq', 'form')):
+        if not any(kw in text for kw in WEBSITE_QUERY_KEYWORDS):
+            return []
+
+    has_website_intent = any(keyword in text for keyword in WEBSITE_QUERY_KEYWORDS) or (
+        len(text.split()) <= 6 and bool(re.search(r'\b(website|link|url|site|portal)\b', text))
+    )
     if not has_website_intent:
         return []
 
@@ -185,33 +191,36 @@ def website_link_response(sites: list) -> str:
     return '\n'.join(lines)
 
 
-def is_small_talk(message: str) -> bool:
+def _match_small_talk_category(message: str):
+    """Match pure small talk using whole-word boundaries without hijacking real college questions."""
     text = message.strip().lower()
     if not text or len(text) > 100:
-        return False
-    for phrases in SMALL_TALK_PATTERNS.values():
+        return None
+    # Never treat messages containing college/academic keywords as pure small talk
+    college_words = (
+        'exam', 'schedule', 'aktu', 'msu', 'bteup', 'dbgi', 'placement', 'job',
+        'admission', 'fee', 'result', 'admit', 'practical', 'viva', 'notice',
+        'syllabus', 'quantum', 'pyq', 'study', 'scholarship', 'university', 'college', 'course'
+    )
+    if any(re.search(r'\b' + re.escape(cw) + r'\b', text) for cw in college_words):
+        return None
+    for cat, phrases in SMALL_TALK_PATTERNS.items():
         for phrase in phrases:
-            if phrase in text:
-                return True
-    return False
+            if re.search(r'\b' + re.escape(phrase) + r'\b', text):
+                return cat
+    return None
+
+
+def is_small_talk(message: str) -> bool:
+    return _match_small_talk_category(message) is not None
+
 
 def generate_small_talk_response(message: str) -> str:
-    text = message.strip().lower()
-    for phrase in SMALL_TALK_PATTERNS['greetings']:
-        if phrase in text:
-            return random.choice(SMALL_TALK_RESPONSES['greeting'])
-    for phrase in SMALL_TALK_PATTERNS['status']:
-        if phrase in text:
-            return random.choice(SMALL_TALK_RESPONSES['status'])
-    for phrase in SMALL_TALK_PATTERNS['thanks']:
-        if phrase in text:
-            return random.choice(SMALL_TALK_RESPONSES['thanks'])
-    for phrase in SMALL_TALK_PATTERNS['farewell']:
-        if phrase in text:
-            return random.choice(SMALL_TALK_RESPONSES['farewell'])
-    for phrase in SMALL_TALK_PATTERNS['identity']:
-        if phrase in text:
-            return random.choice(SMALL_TALK_RESPONSES['identity'])
+    cat = _match_small_talk_category(message)
+    key_map = {'greetings': 'greeting'}
+    resp_key = key_map.get(cat, cat)
+    if resp_key in SMALL_TALK_RESPONSES:
+        return random.choice(SMALL_TALK_RESPONSES[resp_key])
     return "I'm here to help with your college-related questions! Ask me about placements, exams, notices, or admissions. 🎓"
 
 
@@ -226,108 +235,175 @@ def get_gemini_api_key() -> str:
     return ''
 
 
-def call_gemini(prompt: str, api_key: str) -> str:
-    """Call Gemini 1.5 Flash via REST API."""
-    # Try gemini-1.5-flash first, fallback to gemini-pro
-    # Use v1 API with the correct available models
-    models_to_try = [
-        'gemini-2.5-flash',
-        'gemini-2.0-flash',
-        'gemini-2.0-flash-lite'
-    ]
-    
-    for model_name in models_to_try:
+def parse_notice_date(date_str: str) -> datetime:
+    if not date_str or date_str == 'Static Info':
+        return datetime.min
+    for fmt in ("%B %d, %Y", "%B %Y"):
         try:
-            url = f'https://generativelanguage.googleapis.com/v1/models/{model_name}:generateContent?key={api_key}'
+            return datetime.strptime(date_str.strip(), fmt)
+        except Exception:
+            pass
+    return datetime.min
+
+
+def clean_notice_url(url: str) -> str:
+    """Strip WordPress #respond comment fragment from scraped notice URLs."""
+    if not url:
+        return ''
+    return re.sub(r'#respond/?$', '', url.strip())
+
+
+def clean_notice_content(content: str, title: str = '') -> str:
+    """Remove leftover WordPress comment boilerplate from scraped notice content."""
+    if not content:
+        return ''
+    boilerplate = {
+        '*',
+        'leave a reply',
+        'cancel reply',
+        'save my name, email, and website in this browser for the next time i comment.',
+    }
+    cleaned = []
+    title_norm = title.strip().lower()
+    for line in content.splitlines():
+        s = line.strip()
+        if not s or s.lower() in boilerplate:
+            continue
+        if title_norm and s.lower() == title_norm and not cleaned:
+            continue
+        cleaned.append(s)
+    return '\n'.join(cleaned)
+
+
+def get_latest_dataset_date() -> str:
+    """Return the formatted date of the newest dated notice in memory."""
+    if not notices:
+        return ''
+    newest = max((parse_notice_date(n.get('date', '')) for n in notices), default=datetime.min)
+    return newest.strftime("%B %d, %Y") if newest != datetime.min else ''
+
+
+def _extract_gemini_text(result: dict) -> str:
+    candidates = result.get('candidates', [])
+    if not candidates:
+        return ''
+    parts = candidates[0].get('content', {}).get('parts', [])
+    texts = [p.get('text', '') for p in parts if isinstance(p, dict) and not p.get('thought') and p.get('text')]
+    return ''.join(texts).strip()
+
+
+def _post_json(url: str, payload: dict, timeout: int = 25):
+    if requests is not None:
+        resp = requests.post(url, json=payload, headers={'Content-Type': 'application/json'}, timeout=timeout)
+        if not resp.ok:
+            raise urllib.error.HTTPError(url, resp.status_code, resp.text[:300], resp.headers, None)
+        return resp.json()
+    data = json.dumps(payload).encode('utf-8')
+    req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+def call_gemini(prompt: str, api_key: str) -> str:
+    """Call Google Gemini v1beta REST API with current supported models and graceful fallback."""
+    models_to_try = [
+        'gemini-flash-lite-latest',
+        'gemini-3.5-flash-lite',
+        'gemini-3.8-flash',
+        'gemini-flash-latest',
+    ]
+    enable_search = os.getenv('ENABLE_GEMINI_SEARCH', '').lower() == 'true'
+
+    last_error = None
+    for model_name in models_to_try:
+        url = f'https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}'
+        tool_modes = (True, False) if enable_search else (False,)
+        for use_search in tool_modes:
             payload = {
                 'contents': [{'parts': [{'text': prompt}]}],
                 'generationConfig': {
-                    'temperature': 0.7,
+                    'temperature': 0.5,
                     'maxOutputTokens': 2048,
                     'topK': 40,
                     'topP': 0.95,
                 }
             }
-            if requests is not None:
-                resp = requests.post(url, json=payload, headers={'Content-Type': 'application/json'}, timeout=25)
-                resp.raise_for_status()
-                result = resp.json()
-            else:
-                data = json.dumps(payload).encode('utf-8')
-                req = urllib.request.Request(
-                    url,
-                    data=data,
-                    headers={'Content-Type': 'application/json'}
-                )
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    body = resp.read().decode('utf-8')
-                    result = json.loads(body)
-            
-            candidates = result.get('candidates', [])
-            if candidates:
-                parts = candidates[0].get('content', {}).get('parts', [])
-                if parts:
-                    return parts[0].get('text', '').strip()
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode('utf-8') if hasattr(e, 'read') else ''
-            print(f"Gemini HTTP error ({model_name}): {e.code} - {err_body[:200]}")
-            if e.code == 404:
-                continue  # Try next model
-            raise
-        except Exception as e:
-            print(f"Gemini error ({model_name}): {e}")
-            if model_name == models_to_try[-1]:
+            if use_search:
+                payload['tools'] = [{'google_search': {}}]
+
+            try:
+                result = _post_json(url, payload, timeout=18)
+                text = _extract_gemini_text(result)
+                if text:
+                    print(f"[GEMINI] OK via {model_name} (search={use_search})")
+                    return text
+            except urllib.error.HTTPError as e:
+                last_error = e
+                err_body = ''
+                if getattr(e, 'reason', None) and isinstance(e.reason, str):
+                    err_body = e.reason
+                elif hasattr(e, 'read'):
+                    try:
+                        err_body = e.read().decode('utf-8')[:200]
+                    except Exception:
+                        pass
+                print(f"Gemini HTTP error ({model_name}, search={use_search}): {e.code} - {err_body[:200]}")
+                if e.code in (400, 404, 429, 500, 503):
+                    continue
                 raise
-            continue
-    
+            except Exception as e:
+                last_error = e
+                print(f"Gemini error ({model_name}, search={use_search}): {e}")
+                continue
+
+    if last_error:
+        raise last_error
     return ''
 
 
-
 def generate_gemini_response(message: str, context: str) -> str:
-    """Generate a response using Gemini with college context."""
+    """Generate a response using Gemini with college context and temporal/URL grounding."""
     api_key = get_gemini_api_key()
     if not api_key:
         raise ValueError('No Gemini API key configured')
 
+    today_str = datetime.now().strftime("%B %d, %Y")
+    latest_db_date = get_latest_dataset_date() or "Unknown"
+
     system_instructions = (
-        "You are a friendly, professional, and helpful AI college assistant for DBGI (Dev Bhoomi Group of Institutions) Saharanpur. "
-        "Your goal is to help students by providing clear, detailed, conversational, and elaborative answers so that they fully understand "
-        "the information they need. Use all relevant details from the provided context (dates, links, instructions, contact details, branch/course eligibility).\n\n"
-        "YOUR PERSONALITY:\n"
-        "- Friendly, helpful, conversational, supportive, and highly informative.\n"
-        "- Thorough, structured, and easy to talk to, making sure answers are engaging and clear.\n\n"
-        "HOW TO ANSWER EVERY TYPE OF QUESTION:\n"
-        "1. COLLEGE questions (exams, syllabus, placements, notices, admissions, AKTU/BTEUP/MSU): Use the college data context if available. "
-        "Provide comprehensive, detailed, and structured explanations. Include key dates, eligibility, registration/official links, and any step-by-step instructions from the notice. "
-        "Use bullet points and bold headers for clarity so it is easy for students to read. Keep the output detailed, not truncated.\n"
-        "   - CRITICAL RULE FOR LINKS & OVERVIEW: You must ALWAYS include the official markdown link (e.g. `[View Official Notice Here](URL)`) when referencing any notice or event. "
-        "If the notice details/content in the context is very brief, empty, or simply repeats the title, DO NOT just output the title. Instead, write a helpful description/overview explaining what the notice is about (e.g. an exam schedule update, sessional date sheet, or job placement drive) and provide the markdown link so they can click and read it.\n"
-        "   - EXPERT FALLBACK RULE: If the college context is empty, unrelated, or does not contain the answer to the student's question (for example, asking for a syllabus, study topics, exam patterns, or admission criteria that aren't in the notices), DO NOT say 'I do not have that detail' or give a short/empty reply. Instead, answer the question like an expert using your general knowledge. For example, explain the typical syllabus subjects, general exam rules, or standard academic requirements, and guide them on how to find the exact details on the university/college website.\n"
-        "2. CASUAL / GENERAL QUESTIONS: Answer naturally, warmly, and politely (just like ChatGPT or Gemini would). Explain concepts thoroughly with structured points.\n"
-        "3. CAREER / JOB HELP: Give actionable advice, insights, and practical next steps.\n"
-        "4. GENERAL KNOWLEDGE questions: Answer confidently, thoroughly, and directly.\n"
-        "5. MOTIVATIONAL / EMOTIONAL support: Be supportive, encouraging, and empathetic.\n\n"
-        "STRICT RULES:\n"
-        "- Be natural and conversational. Feel free to use polite opening/closing phrases if they make the interaction friendlier (e.g. 'I can help you with that!', 'Here is the detailed information:').\n"
-        "- Use relevant emojis naturally to make the response visually friendly and engaging (e.g. 📅, 📝, 💼, 🎓, 📌, 🚀, 👍).\n"
-        "- Do not truncate or leave out important information from the context. If a notice has links, eligibility criteria, or specific instructions, explain them fully.\n"
-        "- If a highly specific local detail (like a personal student score or private event) is missing from the context, clearly explain what the general procedure is, and provide helpful advice along with a link to the official DBGI portal.\n\n"
+        "You are a friendly, professional, and accurate AI college assistant for DBGI (Dev Bhoomi Group of Institutions) Saharanpur.\n"
+        f"CURRENT DATE: Today is {today_str}. The newest dated notice stored in the local college database is from {latest_db_date}.\n\n"
+        "VERIFIED INSTITUTION & UNIVERSITY GLOSSARY (NEVER alter these official names):\n"
+        "- DBGI: Dev Bhoomi Group of Institutions, Saharanpur (https://dbgisre.edu.in)\n"
+        "- AKTU: Dr. A.P.J. Abdul Kalam Technical University, Lucknow\n"
+        "- BTEUP: Board of Technical Education, Uttar Pradesh\n"
+        "- MSU: Maa Shakumbhari University, Saharanpur\n\n"
+        "ACCURACY & GROUNDING RULES (CRITICAL):\n"
+        "1. TEMPORAL HONESTY: Compare each notice's date and schedule window against today's date ({today_str}). "
+        "Notices from Nov–Dec 2026 and schedules for April–May 2027 represent current 2026–27 and upcoming 2027 exams; "
+        "older notices before November 2026 (such as April–June 2026) are past/archived and must NOT be described as 'upcoming'.\n"
+        "2. AKTU EXAM PRIORITY RULE: Whenever the student asks about AKTU examinations or schedules, ALWAYS lead with the current Odd Semester (2026–27) status first:\n"
+        "   - Clearly highlight that AKTU Odd Semester exam dates are **YET TO BE DECLARED**.\n"
+        "   - Clearly highlight that **exam forms are STILL OPEN** (extended until December 11, 2026 via the Samarth Portal for 1st-year & lateral-entry students) — advise any students who have not yet filled their respective exam forms (for **B.Tech, B.Pharm**, etc.) to complete them before the deadline.\n"
+        "   - Present Odd Sem (2026–27) and Even Sem (2027) schedules & practical windows in a structured Markdown table.\n"
+        "3. MSU EXAM PRIORITY RULE: Whenever the student asks about MSU (Maa Shakumbhari University, Saharanpur) exams, clarify that MSU exam dates are **ALREADY DECLARED** — with 1st-semester exams (BCA, B.P.E.S., BBA, B.Sc. CS, etc.) beginning **December 12, 2026** and 3rd/5th-semester exams running Nov 17 – Dec 30, 2026 — and organize the details in a structured Markdown table.\n"
+        "4. VERBATIM URLS ONLY: When linking to a notice or portal, copy the exact URL verbatim from the 'Official URL/Link:' or 'Details:' fields in the provided context. "
+        "NEVER modify, blend, or invent URLs.\n"
+        "5. NO INVENTED NOTICE DETAILS: If a notice's Details field is brief or empty, summarize only what is stated in the title/date/category and give the verbatim link.\n"
+        "6. GENERAL / ACADEMIC QUESTIONS: For general knowledge, study advice, career tips, or concepts not tied to a specific DBGI notice, answer clearly using your general knowledge.\n\n"
         "RESPONSE FORMAT:\n"
-        "- Use rich markdown formatting (bolding, lists, headers, bullet points) to make information highly readable and easy to scan.\n"
-        "- Always output URLs using standard markdown link syntax like `[Link Text](URL)`. This is essential so the frontend can display clickable links.\n"
-        "- Provide a complete, fully detailed, and elaborative answer. Do not limit the length of your response artificially.\n"
-        "- Answer like a friendly, polished, and intelligent AI assistant in one clear, helpful response.\n\n"
-    )
+        "- Always use clean Markdown tables (`| Column | Column |`) for schedules, comparisons, and deadlines.\n"
+        "- Use short headings (`###`), concise bullet points (`- `), **bold** emphasis, and clickable `[Link Text](URL)` links.\n\n"
+    ).replace("{today_str}", today_str).replace("{latest_db_date}", latest_db_date)
 
     if context:
         full_prompt = (
             system_instructions
-            + "COLLEGE DATA CONTEXT (only use if relevant to the question below — ignore if unrelated):\n"
+            + "COLLEGE DATA CONTEXT (use exact dates and verbatim URLs when relevant — ignore if completely unrelated):\n"
             + context
             + "\n\nStudent's message: "
             + message
-            + "\n\nYour response (if the context above is unrelated to the question, just answer from your general knowledge — don't mention the context):"
+            + "\n\nYour response:"
         )
     else:
         full_prompt = (
@@ -342,6 +418,21 @@ def generate_gemini_response(message: str, context: str) -> str:
 
 
 # ─── Data Loading ──────────────────────────────────────────────────────────────
+
+def _build_and_save_faiss_index(faiss_module, np_module, index_path: str, vector_db_path: str):
+    """Build FAISS IndexFlatL2 from loaded notices and persist to disk."""
+    print('[LOAD] Creating FAISS index from dataset...')
+    texts = [f"{n.get('title','')} {n.get('category','')} {n.get('content','')}" for n in notices]
+    embeddings = model.encode(texts, batch_size=32, show_progress_bar=True)
+    embeddings = np_module.array(embeddings).astype('float32')
+    dimension = embeddings.shape[1]
+    built_index = faiss_module.IndexFlatL2(dimension)
+    built_index.add(embeddings)
+    os.makedirs(vector_db_path, exist_ok=True)
+    faiss_module.write_index(built_index, index_path)
+    print(f'[OK] Created and saved FAISS index with {len(notices)} items')
+    return built_index
+
 
 def load_data():
     global notices, model, index, loading_complete
@@ -381,18 +472,13 @@ def load_data():
 
                 if os.path.exists(index_path):
                     index = faiss_module.read_index(index_path)
-                    print('[OK] Loaded FAISS index successfully')
+                    if index.ntotal != len(notices):
+                        print(f'[WARN] FAISS index count ({index.ntotal}) != dataset count ({len(notices)}); rebuilding...')
+                        index = _build_and_save_faiss_index(faiss_module, np_module, index_path, vector_db_path)
+                    else:
+                        print('[OK] Loaded FAISS index successfully')
                 else:
-                    print('[LOAD] Creating FAISS index from scratch...')
-                    texts = [f"{n.get('title','')} {n.get('category','')} {n.get('content','')}" for n in notices]
-                    embeddings = model.encode(texts, batch_size=32, show_progress_bar=True)
-                    embeddings = np_module.array(embeddings).astype('float32')
-                    dimension = embeddings.shape[1]
-                    index = faiss_module.IndexFlatL2(dimension)
-                    index.add(embeddings)
-                    os.makedirs(vector_db_path, exist_ok=True)
-                    faiss_module.write_index(index, index_path)
-                    print(f'[OK] Created and saved FAISS index with {len(notices)} items')
+                    index = _build_and_save_faiss_index(faiss_module, np_module, index_path, vector_db_path)
 
             except Exception as e:
                 print(f'[WARN] Could not load ML models: {e}')
@@ -420,30 +506,72 @@ print('College assistant initializing in background...')
 
 # ─── Search ────────────────────────────────────────────────────────────────────
 
+def _notice_to_dict(n: dict) -> dict:
+    title = n.get('title', '')
+    return {
+        'title':    title,
+        'date':     n.get('date', ''),
+        'category': n.get('category', ''),
+        'content':  clean_notice_content(n.get('content', ''), title),
+        'url':      clean_notice_url(n.get('url', '')),
+        'source':   n.get('source_file', ''),
+    }
+
+
+def _rerank_by_recency(query: str, candidates: list, top_k: int) -> list:
+    """Blend semantic/keyword rank, key term alignment, and notice recency."""
+    q_lower = query.lower()
+    recency_bias = 1.8 if any(w in q_lower for w in (
+        'latest', 'recent', 'new', 'upcoming', 'next', 'current', 'today',
+        'schedule', 'exam', 'result', 'admit', 'practical', 'viva', 'form',
+        'material', 'quantum', 'pyq', 'notes', 'syllabus', 'btech', 'bpharm',
+        'pharma', 'bca', 'bpes', '2026', '2027'
+    )) else 0.7
+
+    key_terms = [t for t in (
+        'aktu', 'msu', 'bteup', '2027', 'practical', 'quantum', 'material',
+        'pyq', 'notes', 'syllabus', 'bca', 'btech', 'bpharm', 'pharma', 'form', 'odd'
+    ) if t in q_lower]
+
+    total = len(candidates)
+    rescored = []
+    for rank, item in enumerate(candidates):
+        base_score = (total - rank) / max(total, 1)
+        dt = parse_notice_date(item.get('date', ''))
+        if dt != datetime.min:
+            year_norm = max(0.0, min(1.0, (dt - datetime(2021, 1, 1)).days / (6.0 * 365.25)))
+        else:
+            year_norm = 0.35
+
+        haystack = f"{item.get('title', '')} {item.get('category', '')} {item.get('content', '')}".lower()
+        term_hits = sum(1 for t in key_terms if t in haystack)
+        term_bonus = 0.25 * term_hits
+        # Keep current Odd Sem AKTU status ahead of 2027 Even Sem unless user specifically asks for 2027/even
+        if 'aktu' in q_lower and '2027' not in q_lower and 'even' not in q_lower and 'odd semester' in haystack:
+            term_bonus += 0.3
+        rescored.append((base_score + recency_bias * year_norm + term_bonus, item))
+
+    rescored.sort(key=lambda x: x[0], reverse=True)
+    return [item for _, item in rescored[:top_k]]
+
+
 def search_relevant_notices(query: str, top_k: int = 6) -> list:
     global model, index, notices
 
+    if not notices:
+        return []
+
+    candidate_k = min(max(top_k * 4, 24), len(notices))
     if model is not None and index is not None:
         try:
             query_vector = model.encode([query])
-            D, I = index.search(query_vector, min(top_k, len(notices)))
-            results = []
-            for idx in I[0]:
-                if 0 <= idx < len(notices):
-                    n = notices[idx]
-                    results.append({
-                        'title':    n.get('title', ''),
-                        'date':     n.get('date', ''),
-                        'category': n.get('category', ''),
-                        'content':  n.get('content', ''),
-                        'url':      n.get('url', ''),
-                        'source':   n.get('source_file', ''),
-                    })
-            return results
+            D, I = index.search(query_vector, candidate_k)
+            candidates = [_notice_to_dict(notices[idx]) for idx in I[0] if 0 <= idx < len(notices)]
+            return _rerank_by_recency(query, candidates, top_k)
         except Exception as e:
             print(f'Vector search error: {e}, falling back to keyword search')
 
-    return basic_search(query, top_k)
+    return _rerank_by_recency(query, basic_search(query, candidate_k), top_k)
 
 
 def basic_search(query: str, top_k: int = 6) -> list:
@@ -493,17 +621,7 @@ def basic_search(query: str, top_k: int = 6) -> list:
             scored.append((score, notice))
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    return [
-        {
-            'title':    n.get('title', ''),
-            'date':     n.get('date', ''),
-            'category': n.get('category', ''),
-            'content':  n.get('content', ''),
-            'url':      n.get('url', ''),
-            'source':   n.get('source_file', ''),
-        }
-        for _, n in scored[:top_k]
-    ]
+    return [_notice_to_dict(n) for _, n in scored[:top_k]]
 
 
 def build_context(notices_data: list) -> str:
@@ -533,24 +651,20 @@ def chat_response(message: str) -> str:
     if not message:
         return "Please type a question and I'll help you! 😊"
 
-    # Handle basic small talk quickly (greetings, bye, etc.)
-    if is_small_talk(message):
-        return generate_small_talk_response(message)
-
-    # Handle official website requests with clickable links
+    # Handle explicit official website link requests
     websites = find_official_websites(message)
     if websites:
         return website_link_response(websites)
 
+    small_talk = is_small_talk(message)
     print(f'[QUERY] {message}')
 
-    # Try Gemini AI for EVERYTHING — casual, college, general, career, emotional
+    # Use Gemini AI for EVERYTHING when API key is set (including hi/hello and casual chat)
     api_key = get_gemini_api_key()
     if api_key:
         try:
-            # Build college context only if data is loaded (don't block if still loading)
             context = ''
-            if notices:
+            if not small_talk and notices:
                 relevant = search_relevant_notices(message, top_k=6)
                 context = build_context(relevant)
 
@@ -561,7 +675,10 @@ def chat_response(message: str) -> str:
             print(f'Gemini API error: {e}')
             # Fall through to local response
 
-    # Local fallback (when no API key)
+    # Offline / local fallback (when no API key or Gemini error)
+    if small_talk:
+        return generate_small_talk_response(message)
+
     if not notices:
         return 'College database is still loading... Please wait a moment and try again.'
 
@@ -581,9 +698,9 @@ def generate_local_response(message: str, relevant_notices: list) -> str:
 
     msg_lower = message.lower()
 
-    def format_notices(notices_list, label):
+    def format_notices(notices_list, label, limit=5):
         resp = f'Here are {label} I found:\n\n'
-        for n in notices_list[:4]:
+        for n in notices_list[:limit]:
             resp += f'📌 **{n["title"]}**\n'
             if n.get('date'):
                 resp += f'   📅 **Date**: {n["date"]}'
@@ -603,12 +720,41 @@ def generate_local_response(message: str, relevant_notices: list) -> str:
         if items:
             return format_notices(items, 'placement-related notices')
 
-    # Exam/result queries
-    if any(w in msg_lower for w in ['exam', 'schedule', 'result', 'admit card', 'test', 'date sheet', 'time table', 'aktu', 'bteup', 'msu']):
-        items = [n for n in relevant_notices if any(w in (n.get('title','') + n.get('category','')).lower()
-                 for w in ['exam', 'schedule', 'result', 'admit', 'aktu', 'bteup', 'msu'])]
+    # Study material / notes / PYQ queries
+    if any(w in msg_lower for w in ['study material', 'quantum', 'pyq', 'previous year', 'notes', 'syllabus', 'playlist']):
+        items = [n for n in relevant_notices if any(w in (n.get('title','') + n.get('content','')).lower()
+                 for w in ['study material', 'quantum', 'previous year', 'pyq', 'syllabus', 'notes'])]
         if items:
-            return format_notices(items, 'exam-related notices')
+            return format_notices(items, 'study materials & question paper resources')
+
+    # Exam/practical/result queries
+    if any(w in msg_lower for w in ['exam', 'schedule', 'result', 'admit card', 'test', 'date sheet', 'time table', 'practical', 'viva', 'form', 'aktu', 'bteup', 'msu', '2027', 'bpharm', 'pharma']):
+        if 'aktu' in msg_lower and 'msu' not in msg_lower:
+            return (
+                "### 📋 AKTU Examination & Form Status (B.Tech, B.Pharm & Carry-Over)\n\n"
+                "**Important Advisory:** AKTU Odd Semester (2026–27) exam dates are YET TO BE DECLARED, and **exam forms are STILL OPEN** (extended until **December 11, 2026** via the Samarth Portal for 1st-year & lateral-entry students). Any student who has not yet filled their respective exam form (B.Tech, B.Pharm, etc.) should fill it immediately.\n\n"
+                "| Exam Cycle | Theory Dates | Practical / Viva Dates | Status |\n"
+                "|---|---|---|---|\n"
+                "| **Odd Sem (2026–27)** | YET TO BE DECLARED (Expected mid-Dec 2026) | YET TO BE CONFIRMED (Revised college dates pending) | STILL OPEN till Dec 11 (1st Yr/Lateral); ERP closed Dec 7 |\n"
+                "| **Even Sem (2027)** | April 20 – May 20, 2027 (Tentative) | May 1 – May 24, 2027 (Tentative) | Timetable releases March/April 2027 |\n\n"
+                "- **Official AKTU Portal:** [AKTU Official Circulars](https://aktu.ac.in/)\n"
+                "- **Academic Calendar PDF:** [AKTU Calendar 2026–27](https://recb.ac.in/News_content/25421notice_07142026.pdf)"
+            )
+        if 'msu' in msg_lower and 'aktu' not in msg_lower:
+            return (
+                "### 🏛️ Maa Shakumbhari University (MSU), Saharanpur — Exam Schedule\n\n"
+                "**Status:** MSU Odd Semester (2026–27) exam dates are ALREADY DECLARED, with 1st-semester exams starting **December 12, 2026**.\n\n"
+                "| Semester / Course | Odd-Sem Theory (2026–27) | Even-Sem (2027) | Practical / Viva |\n"
+                "|---|---|---|---|\n"
+                "| **1st Sem (BCA, B.P.E.S., BBA, B.Sc. CS, B.Voc IT)** | Starts **Dec 12, 2026** (09:00 AM – 12:00 PM) | April – May 2027 | Notified after theory exams |\n"
+                "| **1st Sem (B.A., B.Sc., B.Com., LL.B.)** | Starts **Dec 11, 2026** (B.Sc. Ag. started Dec 9) | April – May 2027 | At college centres post-theory |\n"
+                "| **3rd & 5th Sem (BCA, B.P.E.S., B.A., B.Sc., B.Com.)** | **Nov 17 – Dec 30, 2026** | April – May 2027 | Notified separately on MSU portal |\n\n"
+                "- **Official MSU Portal:** [MSU Saharanpur Notifications](https://msuniversity.ac.in/)"
+            )
+        items = [n for n in relevant_notices if any(w in (n.get('title','') + n.get('category','') + n.get('content','')).lower()
+                 for w in ['exam', 'schedule', 'result', 'admit', 'practical', 'viva', 'aktu', 'bteup', 'msu', '2027'])]
+        if items:
+            return format_notices(items, 'exam & practical notices')
 
     # Admission queries
     if any(w in msg_lower for w in ['admission', 'enroll', 'apply', 'form', 'registration']):
@@ -617,21 +763,7 @@ def generate_local_response(message: str, relevant_notices: list) -> str:
             return format_notices(items, 'admission-related notices')
 
     # Generic — show top results
-    resp = 'Based on college records, here\'s what I found:\n\n'
-    for n in relevant_notices[:4]:
-        resp += f'📌 **{n["title"]}**\n'
-        if n.get('date'):
-            resp += f'   📅 **Date**: {n["date"]}'
-        if n.get('category'):
-            resp += f' | 🏷️ **Category**: {n["category"]}'
-        resp += '\n'
-        if n.get('content'):
-            resp += f'   📝 **Details**: {n["content"]}\n'
-        if n.get('url'):
-            resp += f'   🔗 **Link**: [{n["title"]}]({n["url"]})\n'
-        resp += '\n'
-    resp += '\nNeed more details? Try rephrasing your question with specific keywords.'
-    return resp.strip()
+    return format_notices(relevant_notices, 'relevant college notices', limit=4) + '\n\nNeed more details? Try rephrasing your question with specific keywords.'
 
 
 # ─── Routes ───────────────────────────────────────────────────────────────────
@@ -662,23 +794,6 @@ def api_status():
     })
 
 
-from datetime import datetime
-
-def parse_notice_date(date_str):
-    if not date_str:
-        return datetime.min
-    try:
-        # e.g., "July 8, 2025" or "June 30, 2026"
-        return datetime.strptime(date_str.strip(), "%B %d, %Y")
-    except Exception:
-        pass
-    try:
-        # e.g., "June 2026"
-        return datetime.strptime(date_str.strip(), "%B %Y")
-    except Exception:
-        pass
-    return datetime.min
-
 @app.route('/api/notices/latest', methods=['GET'])
 def get_latest_notices():
     # Sort notices in descending chronological order
@@ -699,7 +814,7 @@ def get_latest_notices():
             'title': title,
             'category': item.get('category', 'Notice Board'),
             'date': item.get('date', 'Recent'),
-            'url': item.get('url', '')
+            'url': clean_notice_url(item.get('url', ''))
         })
         if len(latest_four) >= 4:
             break

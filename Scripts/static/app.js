@@ -285,7 +285,6 @@ function renderMarkdown(text) {
   const links = [];
   
   // 1. Extract markdown links: [text](url)
-  // Replace them with placeholders
   safe = safe.replace(/\[(.*?)\]\((https?:\/\/[^\s)]+)\)/g, function(match, label, url) {
     const placeholder = `__MD_LINK_PLACEHOLDER_${links.length}__`;
     links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
@@ -301,13 +300,80 @@ function renderMarkdown(text) {
     links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
     return placeholder;
   });
+
+  // Allow safe <br> line breaks emitted by LLMs inside Markdown table cells
+  safe = safe.replace(/&lt;br\s*\/?&gt;/gi, '<br>');
+
+  // 3. Extract inline code & highlight status badges cleanly before adding HTML tags
+  safe = safe.replace(/`([^`\n]+)`/g, '<code class="md-code">$1</code>');
+  safe = safe.replace(/\b(YET TO BE DECLARED|YET TO BE CONFIRMED)\b/gi, '<span class="status-pill pill-warn">$1</span>');
+  safe = safe.replace(/\b(STILL OPEN|ALREADY DECLARED)\b/gi, '<span class="status-pill pill-ok">$1</span>');
   
-  // 3. Process other markdown formatting
+  // 4. Process line-level blocks (tables, headings, dividers, bullets, numbered items)
+  const rawLines = safe.split('\n');
+  const outLines = [];
+  let i = 0;
+  while (i < rawLines.length) {
+    const line = rawLines[i];
+    const trimmed = line.trim();
+
+    // Markdown table block
+    if (
+      trimmed.startsWith('|') &&
+      i + 1 < rawLines.length &&
+      /^\|?[\s:|-]+\|/.test(rawLines[i + 1].trim())
+    ) {
+      const parseRow = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+      const headers = parseRow(trimmed);
+      i += 2; // skip header & separator
+      const bodyRows = [];
+      while (i < rawLines.length && rawLines[i].trim().startsWith('|')) {
+        bodyRows.push(parseRow(rawLines[i].trim()));
+        i++;
+      }
+      let tableHtml = '<div class="md-table-wrap"><table class="md-table"><thead><tr>' +
+        headers.map(h => `<th>${h}</th>`).join('') + '</tr></thead><tbody>';
+      for (const row of bodyRows) {
+        tableHtml += '<tr>' + headers.map((_, idx) => `<td>${row[idx] || ''}</td>`).join('') + '</tr>';
+      }
+      tableHtml += '</tbody></table></div>';
+      outLines.push(tableHtml);
+      continue;
+    }
+
+    if (/^---+$/.test(trimmed)) {
+      outLines.push('<hr class="md-hr">');
+    } else {
+      const hMatch = trimmed.match(/^#{1,4}\s+(.+)$/);
+      if (hMatch) {
+        outLines.push(`<div class="md-h">${hMatch[1]}</div>`);
+      } else {
+        const bMatch = line.match(/^(\s*)[*-]\s+(.+)$/);
+        if (bMatch) {
+          const indent = bMatch[1].length >= 2 ? ' md-li-sub' : '';
+          outLines.push(`<div class="md-li${indent}"><span class="md-bullet">•</span> ${bMatch[2]}</div>`);
+        } else {
+          const nMatch = line.match(/^(\s*)(\d+\.)\s+(.+)$/);
+          if (nMatch) {
+            const indent = nMatch[1].length >= 2 ? ' md-li-sub' : '';
+            outLines.push(`<div class="md-li${indent}"><strong class="md-num">${nMatch[2]}</strong> ${nMatch[3]}</div>`);
+          } else {
+            outLines.push(line);
+          }
+        }
+      }
+    }
+    i++;
+  }
+  safe = outLines.join('\n');
+
+  // 5. Inline formatting and line breaks (avoid extra <br> right after block tags)
   safe = safe.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
-  safe = safe.replace(/\*(.*?)\*/g, '<em>$1</em>');
+  safe = safe.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+  safe = safe.replace(/(<\/div>|<hr class="md-hr">)\n/g, '$1');
   safe = safe.replace(/\n/g, '<br>');
   
-  // 4. Substitute placeholders back
+  // 6. Substitute placeholders back
   for (let i = 0; i < links.length; i++) {
     safe = safe.replace(`__MD_LINK_PLACEHOLDER_${i}__`, links[i]);
   }
@@ -315,20 +381,96 @@ function renderMarkdown(text) {
   return safe;
 }
 
+let thinkingInterval = null;
+let typingTimer      = null;
+
 function showLoading() {
   const { group, bubble } = createMsgGroup('bot');
   group.classList.add('loading');
   group.id = 'loading-group';
-  bubble.innerHTML = `<div class="typing-dots"><span></span><span></span><span></span></div>`;
+  const phases = [
+    'Thinking & searching college notices...',
+    'Analyzing AKTU / MSU / DBGI records...',
+    'Organizing structured response...'
+  ];
+  let phaseIdx = 0;
+  bubble.innerHTML = `
+    <div class="thinking-box">
+      <div class="typing-dots"><span></span><span></span><span></span></div>
+      <span class="thinking-label">${phases[0]}</span>
+    </div>
+  `;
   messagesEl.appendChild(group);
   messagesEl.scrollTop = messagesEl.scrollHeight;
   if (stopBtn) stopBtn.disabled = false;
+
+  clearInterval(thinkingInterval);
+  thinkingInterval = setInterval(() => {
+    phaseIdx = (phaseIdx + 1) % phases.length;
+    const lbl = group.querySelector('.thinking-label');
+    if (lbl) lbl.textContent = phases[phaseIdx];
+  }, 1100);
 }
 
 function removeLoading() {
+  clearInterval(thinkingInterval);
+  thinkingInterval = null;
   const lg = document.getElementById('loading-group');
   if (lg) lg.remove();
-  if (stopBtn) stopBtn.disabled = true;
+}
+
+function streamBotMessage(fullText) {
+  return new Promise(resolve => {
+    removeWelcome();
+    const { group, bubble } = createMsgGroup('bot');
+    messagesEl.appendChild(group);
+
+    let index = 0;
+    const total = fullText.length;
+    // Dynamic pace: crisp letter-by-letter feel (~1-2 chars per tick, slightly faster on huge replies)
+    const stepSize = total > 1400 ? 3 : (total > 700 ? 2 : 1);
+    const baseDelay = total > 1400 ? 12 : 16;
+
+    function finishStream(cancelled) {
+      clearTimeout(typingTimer);
+      typingTimer = null;
+      const displayed = cancelled ? fullText.slice(0, index) + (index < total ? '\n\n⏹️ *Response stopped.*' : '') : fullText;
+      bubble.innerHTML = renderMarkdown(displayed);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+      resolve();
+    }
+
+    // Store cancellation hook on stop handler
+    window._cancelActiveStream = () => finishStream(true);
+
+    function tick() {
+      if (!isBusy) {
+        finishStream(true);
+        return;
+      }
+      index = Math.min(total, index + stepSize);
+      const partial = fullText.slice(0, index);
+      bubble.innerHTML = renderMarkdown(partial) + '<span class="typing-cursor" aria-hidden="true"></span>';
+
+      // Auto-scroll only if near bottom
+      const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 140;
+      if (nearBottom) {
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+
+      if (index >= total) {
+        window._cancelActiveStream = null;
+        finishStream(false);
+        return;
+      }
+
+      const lastChar = fullText[index - 1];
+      const extraDelay = (lastChar === '\n' || lastChar === '.' || lastChar === '!') ? 22 : 0;
+      typingTimer = setTimeout(tick, baseDelay + extraDelay);
+    }
+
+    tick();
+  });
 }
 
 function stopCurrentRequest() {
@@ -336,12 +478,17 @@ function stopCurrentRequest() {
     currentAbortController.abort();
     currentAbortController = null;
   }
-  if (isBusy) {
+  isBusy = false;
+  if (typeof window._cancelActiveStream === 'function') {
+    const fn = window._cancelActiveStream;
+    window._cancelActiveStream = null;
+    fn();
+  } else {
+    removeLoading();
     appendMessage('bot', '⏹️ Request stopped.');
   }
-  isBusy = false;
   sendBtn.disabled = false;
-  removeLoading();
+  if (stopBtn) stopBtn.disabled = true;
 }
 
 async function sendMessage() {
@@ -375,7 +522,7 @@ async function sendMessage() {
     } else {
       const data = await res.json();
       const reply = data.reply || 'I received an empty response. Please try again.';
-      appendMessage('bot', reply);
+      await streamBotMessage(reply);
     }
   } catch (err) {
     removeLoading();
@@ -386,6 +533,7 @@ async function sendMessage() {
     }
   } finally {
     currentAbortController = null;
+    window._cancelActiveStream = null;
     isBusy = false;
     sendBtn.disabled = false;
     if (stopBtn) stopBtn.disabled = true;

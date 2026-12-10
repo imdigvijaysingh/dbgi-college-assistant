@@ -346,6 +346,18 @@ if homepage_path.exists():
         except Exception as e:
             print(f"Error parsing admission.txt as JSON: {e}. Falling back to default parsing.")
 
+# --- Step 2b: Merge curated manual/latest updates if present ---
+manual_updates_path = Path("../output/manual_updates.json")
+if manual_updates_path.exists():
+    try:
+        with open(manual_updates_path, "r", encoding="utf-8") as f:
+            manual_items = json.load(f)
+        if isinstance(manual_items, list):
+            all_records.extend(manual_items)
+            print(f"Loaded {len(manual_items)} manual update records from {manual_updates_path}")
+    except Exception as e:
+        print(f"Error loading manual_updates.json: {e}")
+
 # --- Step 3: De-duplicate records by title ---
 # If a notice exists both in list and as specific post, we keep the one with longer content.
 unique_records = {}
@@ -382,4 +394,4 @@ output_path.parent.mkdir(parents=True, exist_ok=True)
 with open(output_path, "w", encoding="utf-8") as f:
     json.dump(final_records, f, indent=2, ensure_ascii=False)
 
-print(f"Generated unified notice_dataset.json with {len(final_records)} unique records!")
+print(f"Generated unified notice_dataset.json with {len(final_records)} unique records!")
