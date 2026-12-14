@@ -711,14 +711,18 @@ def build_context(notices_data: list) -> str:
 
 def _is_exam_or_result_date_query(text: str) -> bool:
     q = text.lower()
-    has_exam_topic = any(w in q for w in (
-        'exam', 'date sheet', 'datesheet', 'timetable', 'time table',
-        'schedule', 'practical', 'viva', 'result', 'results', 'marks', 'back paper'
-    ))
-    # Do not trigger for general study materials or official website link asks
-    if any(w in q for w in ('study material', 'quantum', 'pyq', 'previous year', 'notes', 'syllabus')):
+    # Do not block study material requests, uploaded document/circular queries, or form-extension asks
+    if any(w in q for w in (
+        'study material', 'quantum', 'pyq', 'previous year', 'notes', 'syllabus',
+        'uploaded', 'circular', 'pdf', 'document', 'exam form', 'form extension'
+    )):
         return False
-    return has_exam_topic
+    return any(w in q for w in (
+        'exam date', 'exam dates', 'exams date', 'next exam', 'exam schedule',
+        'date sheet', 'datesheet', 'timetable', 'time table',
+        'practical date', 'viva date', 'result date', 'results date',
+        'exam result', 'exam results', 'results coming', 'back paper',
+    )) or bool(re.search(r'\bwhen\b.*\b(exam|exams|practical|viva|result|results)\b', q))
 
 
 def _extract_course_and_sem_status(text: str) -> tuple:
