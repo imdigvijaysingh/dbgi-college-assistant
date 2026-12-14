@@ -65,8 +65,12 @@ _mongo_client = None
 _mongo_db = None
 
 
+def _get_mongo_uri() -> str:
+    return (os.getenv('MONGODB_URI', '') or os.getenv('MONGO_URI', '')).strip()
+
+
 def is_mongodb_configured() -> bool:
-    return bool(os.getenv('MONGODB_URI', '').strip() and MongoClient is not None)
+    return bool(_get_mongo_uri() and MongoClient is not None)
 
 
 def get_db():
@@ -76,7 +80,7 @@ def get_db():
     if _mongo_db is not None:
         return _mongo_db
     try:
-        uri = os.getenv('MONGODB_URI', '').strip()
+        uri = _get_mongo_uri()
         db_name = os.getenv('MONGODB_DB_NAME', 'dbgi_assistant').strip() or 'dbgi_assistant'
         _mongo_client = MongoClient(uri, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
         _mongo_db = _mongo_client[db_name]
@@ -172,7 +176,7 @@ def fetch_text_from_url(url: str, timeout: int = 8) -> str:
         sep = '&' if '?' in url else '?'
         res = requests.get(f'{url}{sep}_t={int(time.time())}', timeout=timeout)
         if res.ok:
-            return res.text
+            return res.content.decode('utf-8', errors='replace')
     except Exception as e:
         print(f'[WARN] Failed to fetch transcript from ImageKit URL: {e}')
     return ''
