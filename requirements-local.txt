@@ -1,0 +1,7 @@
+-r requirements.txt
+faiss-cpu
+sentence-transformers
+numpy
+torch
+beautifulsoup4
+lxml

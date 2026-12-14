@@ -20,3 +20,6 @@ Scripts/deactivate.bat
 .env
 *.env
 Scripts/.env
+
+# Local fallback chat archives
+chat_archives/

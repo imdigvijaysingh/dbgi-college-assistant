@@ -12,7 +12,7 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Space+Grotesk:wght@500;700&display=swap"
     rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
 </head>
 
 <body>
@@ -73,6 +73,20 @@
         </div>
       </div>
 
+
+      <div class="sidebar-tools">
+        <p class="nav-label">Workspace & Admin</p>
+        <button class="sidebar-action-btn" id="open-admin-upload" type="button">
+          <span>📤</span> Upload Notice / PDF
+        </button>
+        <div class="export-row">
+          <span class="export-label">Export Chat:</span>
+          <button class="export-pill" data-fmt="md" type="button" title="Download Markdown">MD</button>
+          <button class="export-pill" data-fmt="txt" type="button" title="Download Plain Text">TXT</button>
+          <button class="export-pill" data-fmt="docx" type="button" title="Download Word DOCX">DOCX</button>
+        </div>
+        <div class="storage-meta" id="storage-meta">Archive: Local / Ready</div>
+      </div>
 
       <div class="sidebar-status">
         <div class="status-dot" id="status-dot"></div>
@@ -157,7 +171,59 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=6"></script>
+  <!-- Admin Upload Notice / Datasheet Modal -->
+  <div class="modal-backdrop" id="admin-modal" aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-labelledby="admin-modal-title">
+      <div class="modal-header">
+        <h2 id="admin-modal-title">📤 Admin Notice & Datasheet Upload</h2>
+        <button class="modal-close" id="close-admin-modal" type="button" aria-label="Close">&times;</button>
+      </div>
+      <p class="modal-desc">Upload 20–30 page Hindi or English exam datasheets, notices, or circulars (.pdf, .txt, .png, .jpg). The AI reads every page and updates live answers immediately.</p>
+      <form id="admin-upload-form" class="admin-form">
+        <label class="form-field">
+          <span>Admin Passcode</span>
+          <input type="password" id="admin-password" placeholder="Enter admin passcode (default: dbgi-admin)" required />
+        </label>
+        <label class="form-field">
+          <span>Notice / Datasheet Title</span>
+          <input type="text" id="admin-title" placeholder="e.g., AKTU Odd Sem 2026-27 Date Sheet" required />
+        </label>
+        <label class="form-field">
+          <span>Category</span>
+          <select id="admin-category">
+            <option value="Notice Board">Notice Board</option>
+            <option value="AKTU">AKTU</option>
+            <option value="MSU">MSU</option>
+            <option value="BTEUP">BTEUP</option>
+            <option value="Placements">Placements</option>
+            <option value="Admission">Admission</option>
+          </select>
+        </label>
+        <label class="form-field">
+          <span>Select File (PDF, Image, or Text)</span>
+          <input type="file" id="admin-file" accept=".pdf,.txt,.md,.png,.jpg,.jpeg,.webp" required />
+        </label>
+        <button type="submit" class="upload-submit-btn" id="upload-submit-btn">Upload & Analyze with AI</button>
+      </form>
+
+      <div class="upload-progress" id="upload-progress" style="display:none;">
+        <div class="upload-spinner"></div>
+        <div>
+          <strong id="upload-progress-title">Analyzing document...</strong>
+          <p id="upload-progress-sub">Reading Hindi/English pages, dates, and schedules...</p>
+        </div>
+      </div>
+
+      <div class="upload-result" id="upload-result" style="display:none;"></div>
+
+      <div class="uploaded-docs-section">
+        <h3>Uploaded Documents</h3>
+        <div id="uploaded-docs-list" class="uploaded-docs-list">Loading...</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=7"></script>
 </body>
 
 </html>

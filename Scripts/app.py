@@ -7,13 +7,33 @@ if sys.stderr and hasattr(sys.stderr, 'buffer'):
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
 
 from pathlib import Path
-from flask import Flask, request, jsonify, render_template
+from flask import Flask, request, jsonify, render_template, Response
 import os
 import json
 import threading
 import re
 import random
 from datetime import datetime
+
+# Ensure parent directory is importable even when executed via `cd Scripts && python app.py`
+_ROOT_DIR = str(Path(__file__).resolve().parent.parent)
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+from Scripts.storage_service import (
+    export_session_document,
+    generate_imagekit_auth,
+    get_cached_faq_reply,
+    get_current_session_text,
+    get_relevant_history_context,
+    get_storage_stats,
+    list_chat_archives,
+    list_uploaded_documents,
+    load_uploaded_chunks_as_notices,
+    save_chat_turn,
+    save_faq_cache,
+)
+from Scripts.doc_processor import process_admin_document
 
 try:
     import requests
@@ -57,6 +77,7 @@ app = Flask(__name__, template_folder='templates', static_folder='static')
 
 # Global variables
 notices = []
+uploaded_notices = []
 model = None
 index = None
 loading_complete = False
@@ -304,15 +325,15 @@ def _post_json(url: str, payload: dict, timeout: int = 25):
         return json.loads(resp.read().decode('utf-8'))
 
 
-def call_gemini(prompt: str, api_key: str) -> str:
-    """Call Google Gemini v1beta REST API with current supported models and graceful fallback."""
+def call_gemini_parts(parts: list, api_key: str, temperature: float = 0.4, allow_search: bool = True) -> str:
+    """Call Google Gemini v1beta REST API with arbitrary text/multimodal parts and model fallback."""
     models_to_try = [
         'gemini-flash-lite-latest',
         'gemini-3.5-flash-lite',
         'gemini-3.8-flash',
         'gemini-flash-latest',
     ]
-    enable_search = os.getenv('ENABLE_GEMINI_SEARCH', '').lower() == 'true'
+    enable_search = allow_search and os.getenv('ENABLE_GEMINI_SEARCH', '').lower() == 'true'
 
     last_error = None
     for model_name in models_to_try:
@@ -320,9 +341,9 @@ def call_gemini(prompt: str, api_key: str) -> str:
         tool_modes = (True, False) if enable_search else (False,)
         for use_search in tool_modes:
             payload = {
-                'contents': [{'parts': [{'text': prompt}]}],
+                'contents': [{'parts': parts}],
                 'generationConfig': {
-                    'temperature': 0.5,
+                    'temperature': temperature,
                     'maxOutputTokens': 2048,
                     'topK': 40,
                     'topP': 0.95,
@@ -332,7 +353,7 @@ def call_gemini(prompt: str, api_key: str) -> str:
                 payload['tools'] = [{'google_search': {}}]
 
             try:
-                result = _post_json(url, payload, timeout=18)
+                result = _post_json(url, payload, timeout=35)
                 text = _extract_gemini_text(result)
                 if text:
                     print(f"[GEMINI] OK via {model_name} (search={use_search})")
@@ -361,8 +382,13 @@ def call_gemini(prompt: str, api_key: str) -> str:
     return ''
 
 
-def generate_gemini_response(message: str, context: str) -> str:
-    """Generate a response using Gemini with college context and temporal/URL grounding."""
+def call_gemini(prompt: str, api_key: str) -> str:
+    """Call Google Gemini v1beta REST API with text prompt."""
+    return call_gemini_parts([{'text': prompt}], api_key, temperature=0.5, allow_search=True)
+
+
+def generate_gemini_response(message: str, context: str, history_context: str = '') -> str:
+    """Generate a response using Gemini with college context, companion history, and temporal/URL grounding."""
     api_key = get_gemini_api_key()
     if not api_key:
         raise ValueError('No Gemini API key configured')
@@ -371,14 +397,14 @@ def generate_gemini_response(message: str, context: str) -> str:
     latest_db_date = get_latest_dataset_date() or "Unknown"
 
     system_instructions = (
-        "You are a friendly, professional, and accurate AI college assistant for DBGI (Dev Bhoomi Group of Institutions) Saharanpur.\n"
+        "You are a warm, reliable AI companion and college assistant for DBGI (Dev Bhoomi Group of Institutions) Saharanpur.\n"
         f"CURRENT DATE: Today is {today_str}. The newest dated notice stored in the local college database is from {latest_db_date}.\n\n"
         "VERIFIED INSTITUTION & UNIVERSITY GLOSSARY (NEVER alter these official names):\n"
         "- DBGI: Dev Bhoomi Group of Institutions, Saharanpur (https://dbgisre.edu.in)\n"
         "- AKTU: Dr. A.P.J. Abdul Kalam Technical University, Lucknow\n"
         "- BTEUP: Board of Technical Education, Uttar Pradesh\n"
         "- MSU: Maa Shakumbhari University, Saharanpur\n\n"
-        "ACCURACY & GROUNDING RULES (CRITICAL):\n"
+        "ACCURACY, COMPANION & GROUNDING RULES (CRITICAL):\n"
         "1. TEMPORAL HONESTY: Compare each notice's date and schedule window against today's date ({today_str}). "
         "Notices from Nov–Dec 2026 and schedules for April–May 2027 represent current 2026–27 and upcoming 2027 exams; "
         "older notices before November 2026 (such as April–June 2026) are past/archived and must NOT be described as 'upcoming'.\n"
@@ -389,31 +415,31 @@ def generate_gemini_response(message: str, context: str) -> str:
         "3. MSU EXAM PRIORITY RULE: Whenever the student asks about MSU (Maa Shakumbhari University, Saharanpur) exams, clarify that MSU exam dates are **ALREADY DECLARED** — with 1st-semester exams (BCA, B.P.E.S., BBA, B.Sc. CS, etc.) beginning **December 12, 2026** and 3rd/5th-semester exams running Nov 17 – Dec 30, 2026 — and organize the details in a structured Markdown table.\n"
         "4. VERBATIM URLS ONLY: When linking to a notice or portal, copy the exact URL verbatim from the 'Official URL/Link:' or 'Details:' fields in the provided context. "
         "NEVER modify, blend, or invent URLs.\n"
-        "5. NO INVENTED NOTICE DETAILS: If a notice's Details field is brief or empty, summarize only what is stated in the title/date/category and give the verbatim link.\n"
-        "6. GENERAL / ACADEMIC QUESTIONS: For general knowledge, study advice, career tips, or concepts not tied to a specific DBGI notice, answer clearly using your general knowledge.\n\n"
+        "5. COMPANION MEMORY & UNIVERSAL COURSE/SEM CLARIFICATION: Use the provided CONVERSATION & PAST SESSION MEMORY (if present) to remember the student's course/year/previous questions so replies feel personal, consistent, and supportive. "
+        "Remember: DBGI covers EVERY branch, EVERY course (B.Tech, B.Pharm, BCA, BBA, MBA, MCA, Diploma/Polytechnic, B.P.E.S., B.A., B.Sc., B.Com., LL.B., etc.), and EVERY semester (1st–8th Sem). Never assume the student is B.Tech 4th year unless they tell you. "
+        "Whenever a student asks specifically for exam dates or exam result dates without having provided both their course/branch and semester (either in this message or earlier in conversation history), politely ask them which course/branch and semester they are asking for.\n"
+        "6. NO INVENTED NOTICE DETAILS: If a notice's Details field is brief or empty, summarize only what is stated in the title/date/category and give the verbatim link.\n"
+        "7. GENERAL / ACADEMIC QUESTIONS: For general knowledge, study advice, career tips, or concepts not tied to a specific DBGI notice, answer clearly using your general knowledge.\n\n"
         "RESPONSE FORMAT:\n"
         "- Always use clean Markdown tables (`| Column | Column |`) for schedules, comparisons, and deadlines.\n"
         "- Use short headings (`###`), concise bullet points (`- `), **bold** emphasis, and clickable `[Link Text](URL)` links.\n\n"
     ).replace("{today_str}", today_str).replace("{latest_db_date}", latest_db_date)
 
+    prompt_sections = [system_instructions]
+    if history_context:
+        prompt_sections.append(
+            "CONVERSATION & PAST SESSION MEMORY (archived in ImageKit & indexed by MongoDB — use for context and continuity):\n"
+            + history_context
+            + "\n"
+        )
     if context:
-        full_prompt = (
-            system_instructions
-            + "COLLEGE DATA CONTEXT (use exact dates and verbatim URLs when relevant — ignore if completely unrelated):\n"
+        prompt_sections.append(
+            "COLLEGE DATA CONTEXT (use exact dates and verbatim URLs when relevant — ignore if completely unrelated):\n"
             + context
-            + "\n\nStudent's message: "
-            + message
-            + "\n\nYour response:"
+            + "\n"
         )
-    else:
-        full_prompt = (
-            system_instructions
-            + "Student's message: "
-            + message
-            + "\n\nYour response:"
-        )
-
-    return call_gemini(full_prompt, api_key)
+    prompt_sections.append("Student's message: " + message + "\n\nYour response:")
+    return call_gemini("\n".join(prompt_sections), api_key)
 
 
 
@@ -435,7 +461,7 @@ def _build_and_save_faiss_index(faiss_module, np_module, index_path: str, vector
 
 
 def load_data():
-    global notices, model, index, loading_complete
+    global notices, uploaded_notices, model, index, loading_complete
 
     try:
         dataset_path = os.path.join(os.path.dirname(__file__), '..', 'output', 'notice_dataset.json')
@@ -447,15 +473,23 @@ def load_data():
         notices = data
         print(f'[OK] Loaded {len(notices)} notices')
 
+        try:
+            uploaded_notices = load_uploaded_chunks_as_notices()
+            if uploaded_notices:
+                print(f'[OK] Loaded {len(uploaded_notices)} admin-uploaded document chunks')
+        except Exception as ue:
+            print(f'[WARN] Could not load uploaded chunks: {ue}')
+            uploaded_notices = []
+
         if not notices:
             print('[WARN] Notice dataset is empty!')
             loading_complete = True
             return False
 
-        # Try loading ML models (auto-enable LOW_MEMORY on Render 512MB tier unless explicitly disabled)
+        # Try loading ML models (auto-enable LOW_MEMORY on Render/Vercel serverless unless explicitly disabled)
         low_mem_env = os.getenv('LOW_MEMORY', '').lower()
-        is_render = os.getenv('RENDER', '').lower() == 'true'
-        if low_mem_env == 'true' or (is_render and low_mem_env != 'false'):
+        is_serverless = os.getenv('RENDER', '').lower() == 'true' or bool(os.getenv('VERCEL'))
+        if low_mem_env == 'true' or (is_serverless and low_mem_env != 'false'):
             print('[INFO] LOW_MEMORY mode is active. Skipping ML model loading (using keyword search + recency ranking).')
             model = None
             index = None
@@ -548,6 +582,8 @@ def _rerank_by_recency(query: str, candidates: list, top_k: int) -> list:
         haystack = f"{item.get('title', '')} {item.get('category', '')} {item.get('content', '')}".lower()
         term_hits = sum(1 for t in key_terms if t in haystack)
         term_bonus = 0.25 * term_hits
+        if item.get('source', '').startswith('uploaded:'):
+            term_bonus += 0.65
         # Keep current Odd Sem AKTU status ahead of 2027 Even Sem unless user specifically asks for 2027/even
         if 'aktu' in q_lower and '2027' not in q_lower and 'even' not in q_lower and 'odd semester' in haystack:
             term_bonus += 0.3
@@ -558,33 +594,49 @@ def _rerank_by_recency(query: str, candidates: list, top_k: int) -> list:
 
 
 def search_relevant_notices(query: str, top_k: int = 6) -> list:
-    global model, index, notices
+    global model, index, notices, uploaded_notices
 
-    if not notices:
+    if not notices and not uploaded_notices:
         return []
 
-    candidate_k = min(max(top_k * 4, 24), len(notices))
-    if model is not None and index is not None:
+    candidate_k = min(max(top_k * 4, 24), max(len(notices), 1))
+    candidates = []
+    if model is not None and index is not None and notices:
         try:
             query_vector = model.encode([query])
             D, I = index.search(query_vector, candidate_k)
             candidates = [_notice_to_dict(notices[idx]) for idx in I[0] if 0 <= idx < len(notices)]
-            return _rerank_by_recency(query, candidates, top_k)
         except Exception as e:
             print(f'Vector search error: {e}, falling back to keyword search')
+            candidates = basic_search(query, candidate_k)
+    else:
+        candidates = basic_search(query, candidate_k)
 
-    return _rerank_by_recency(query, basic_search(query, candidate_k), top_k)
+    # Always search admin-uploaded Hindi/English document chunks and merge seamlessly
+    if uploaded_notices:
+        uploaded_hits = _score_notices_list(query, uploaded_notices, top_k=min(top_k, len(uploaded_notices)))
+        # Deduplicate while giving uploaded admin documents priority visibility
+        seen = set()
+        merged = []
+        for item in uploaded_hits + candidates:
+            sig = (item.get('title', ''), item.get('source', ''))
+            if sig not in seen:
+                seen.add(sig)
+                merged.append(item)
+        candidates = merged
+
+    return _rerank_by_recency(query, candidates, top_k)
 
 
-def basic_search(query: str, top_k: int = 6) -> list:
-    if not notices:
+def _score_notices_list(query: str, source_list: list, top_k: int = 6) -> list:
+    if not source_list:
         return []
 
     query_lower = query.lower()
-    query_words = [w for w in re.split(r'\W+', query_lower) if len(w) > 1]
+    query_words = [w for w in re.split(r'[^a-zA-Z0-9\u0900-\u097F]+', query_lower) if len(w) > 1]
 
     if not query_words:
-        return [_notice_to_dict(n) for n in notices[:top_k]]
+        return [_notice_to_dict(n) for n in source_list[:top_k]]
 
     # Generate search terms including singular forms for plurals to prevent mismatch (e.g., 'fees' matching 'fee')
     search_words = set(query_words)
@@ -595,19 +647,17 @@ def basic_search(query: str, top_k: int = 6) -> list:
             search_words.add(word[:-2])
 
     scored = []
-    for notice in notices:
-        title   = notice.get('title', '').lower()
+    for notice in source_list:
+        title = notice.get('title', '').lower()
         content = notice.get('content', '').lower()
         category = notice.get('category', '').lower()
         score = 0
 
-        # Exact substring checks for full query
         if query_lower in title:
             score += 25
         if query_lower in content:
             score += 15
 
-        # Individual word matches (using search_words with singular stem fallback)
         for word in search_words:
             if word in title:
                 score += 5
@@ -624,6 +674,10 @@ def basic_search(query: str, top_k: int = 6) -> list:
 
     scored.sort(key=lambda x: x[0], reverse=True)
     return [_notice_to_dict(n) for _, n in scored[:top_k]]
+
+
+def basic_search(query: str, top_k: int = 6) -> list:
+    return _score_notices_list(query, notices, top_k=top_k)
 
 
 def build_context(notices_data: list) -> str:
@@ -646,46 +700,148 @@ def build_context(notices_data: list) -> str:
 
 # ─── Main Chat Logic ───────────────────────────────────────────────────────────
 
-def chat_response(message: str) -> str:
+def _is_exam_or_result_date_query(text: str) -> bool:
+    q = text.lower()
+    has_exam_topic = any(w in q for w in (
+        'exam', 'date sheet', 'datesheet', 'timetable', 'time table',
+        'schedule', 'practical', 'viva', 'result', 'results', 'marks', 'back paper'
+    ))
+    # Do not trigger for general study materials or official website link asks
+    if any(w in q for w in ('study material', 'quantum', 'pyq', 'previous year', 'notes', 'syllabus')):
+        return False
+    return has_exam_topic
+
+
+def _extract_course_and_sem_status(text: str) -> tuple:
+    q = text.lower()
+    course_terms = (
+        'btech', 'b.tech', 'bpharma', 'b.pharma', 'bpharm', 'b.pharm',
+        'bca', 'bba', 'mba', 'mca', 'bpes', 'b.p.e.s', 'diploma', 'polytechnic',
+        'bteup', 'ba', 'b.a', 'bsc', 'b.sc', 'bcom', 'b.com', 'llb', 'll.b',
+        'cse', 'mechanical', 'civil', 'ece', 'eee', 'it', 'pharmacy', 'agriculture', 'ag'
+    )
+    sem_terms = (
+        '1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th',
+        'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth',
+        'sem', 'semester', 'year', 'yr', 'odd', 'even', 'final'
+    )
+    has_course = any(re.search(r'(?<![a-z])' + re.escape(c) + r'(?![a-z])', q) for c in course_terms)
+    has_sem = any(re.search(r'(?<![a-z])' + re.escape(s) + r'(?![a-z])', q) for s in sem_terms) or bool(re.search(r'\b[1-8]\s*(?:sem|semester|st|nd|rd|th)\b', q))
+    return has_course, has_sem
+
+
+def _is_followup_message(message: str, has_current_history: bool = False) -> bool:
+    if not has_current_history:
+        return False
+    q = message.lower()
+    has_c, has_s = _extract_course_and_sem_status(q)
+    if (has_c or has_s) and len(q.split()) <= 8:
+        return True
+    return any(re.search(r'\b' + w + r'\b', q) for w in ('it', 'that', 'this', 'more', 'elaborate', 'above', 'previous', 'earlier', 'my', 'i'))
+
+
+def _build_course_sem_prompt(message: str, has_course: bool, has_sem: bool) -> str:
+    missing = []
+    if not has_course:
+        missing.append("**course / branch** (e.g., B.Tech CSE, B.Pharm, BCA, BBA, MBA, MCA, Diploma/BTEUP, B.P.E.S., B.A./B.Sc./B.Com.)")
+    if not has_sem:
+        missing.append("**semester / year** (e.g., 1st Sem, 3rd Sem, 5th Sem, 7th Sem, or 2nd/4th Year)")
+    need_txt = " and ".join(missing)
+    return (
+        f"I can check the exact **exam / result dates** for you across any DBGI program (AKTU, MSU, or BTEUP)! 🎓\n\n"
+        f"Before I pull the schedule, could you please tell me your {need_txt}?\n\n"
+        f"- *Example:* `B.Tech CSE 5th Sem` · `BCA 1st Sem` · `B.Pharm 3rd Sem` · `Diploma 2nd Year`"
+    )
+
+
+def chat_response(message: str, session_id: str = 'default') -> tuple:
     global loading_complete, model, index, notices
 
     message = message.strip()
     if not message:
-        return "Please type a question and I'll help you! 😊"
+        return "Please type a question and I'll help you! 😊", {}
 
     # Handle explicit official website link requests
     websites = find_official_websites(message)
     if websites:
-        return website_link_response(websites)
+        reply = website_link_response(websites)
+        meta = save_chat_turn(session_id, message, reply)
+        return reply, meta
 
     small_talk = is_small_talk(message)
-    print(f'[QUERY] {message}')
+    print(f'[QUERY] {message} (session={session_id})')
 
-    # Use Gemini AI for EVERYTHING when API key is set (including hi/hello and casual chat)
+    # Fetch companion history & keyword-matched past MD transcripts from MongoDB -> ImageKit
+    history_context = ''
+    try:
+        history_context = get_relevant_history_context(session_id, message)
+    except Exception as he:
+        print(f'[WARN] History context lookup skipped: {he}')
+
+    # If asking specifically for exam dates or exam result dates without course + semester, ask first!
+    current_session_text = ''
+    try:
+        current_session_text = get_current_session_text(session_id)
+    except Exception:
+        pass
+
+    if not small_talk and _is_exam_or_result_date_query(message):
+        combined_text = f"{current_session_text}\n{message}"
+        has_course, has_sem = _extract_course_and_sem_status(combined_text)
+        if not (has_course and has_sem):
+            reply = _build_course_sem_prompt(message, has_course, has_sem)
+            meta = save_chat_turn(session_id, message, reply)
+            return reply, meta
+
+    # Combine short course/sem reply with recent CURRENT-session intent for better retrieval (never cross-session)
+    has_curr_history = bool(current_session_text.strip())
+    is_followup = _is_followup_message(message, has_current_history=has_curr_history)
+    search_query = message
+    if is_followup and history_context:
+        curr_block = history_context.split('Relevant past archived session')[0]
+        last_q = re.findall(r'- Student asked:\s*(.+)', curr_block)
+        if last_q:
+            search_query = f"{last_q[-1]} {message}"
+
+    # Fast zero-cost FAQ cache for standalone factual questions (bypassed for follow-ups or small talk)
+    if not small_talk and not is_followup:
+        cached = get_cached_faq_reply(search_query)
+        if cached:
+            print('[CACHE] Served fast FAQ cached response')
+            meta = save_chat_turn(session_id, message, cached)
+            return cached, meta
+
+    # Use Gemini AI when API key is configured (including hi/hello and companion chat)
     api_key = get_gemini_api_key()
     if api_key:
         try:
             context = ''
-            if not small_talk and notices:
-                relevant = search_relevant_notices(message, top_k=6)
+            if not small_talk and (notices or uploaded_notices):
+                relevant = search_relevant_notices(search_query, top_k=6)
                 context = build_context(relevant)
 
-            response = generate_gemini_response(message, context)
+            response = generate_gemini_response(message, context, history_context=history_context)
             if response:
-                return response
+                if not small_talk and not is_followup:
+                    save_faq_cache(search_query, response)
+                meta = save_chat_turn(session_id, message, response)
+                return response, meta
         except Exception as e:
             print(f'Gemini API error: {e}')
-            # Fall through to local response
 
     # Offline / local fallback (when no API key or Gemini error)
     if small_talk:
-        return generate_small_talk_response(message)
+        reply = generate_small_talk_response(message)
+        meta = save_chat_turn(session_id, message, reply)
+        return reply, meta
 
-    if not notices:
-        return 'College database is still loading... Please wait a moment and try again.'
+    if not notices and not uploaded_notices:
+        return 'College database is still loading... Please wait a moment and try again.', {}
 
-    relevant = search_relevant_notices(message, top_k=6)
-    return generate_local_response(message, relevant)
+    relevant = search_relevant_notices(search_query, top_k=6)
+    reply = generate_local_response(search_query, relevant)
+    meta = save_chat_turn(session_id, message, reply)
+    return reply, meta
 
 
 
@@ -728,6 +884,26 @@ def generate_local_response(message: str, relevant_notices: list) -> str:
                  for w in ['study material', 'quantum', 'previous year', 'pyq', 'syllabus', 'notes'])]
         if items:
             return format_notices(items, 'study materials & question paper resources')
+
+    # Prioritize specifically matched admin-uploaded documents (Hindi/English datasheets & circulars)
+    uploaded_items = [n for n in relevant_notices if n.get('source', '').startswith('uploaded:')]
+    if uploaded_items:
+        boilerplate = {
+            'when', 'what', 'where', 'which', 'how', 'are', 'is', 'the', 'for', 'of', 'in', 'on', 'to', 'and',
+            'sem', 'semester', 'year', 'exam', 'exams', 'date', 'dates', 'result', 'results', 'notice',
+            'schedule', 'time', 'table', 'datesheet', 'aktu', 'msu', 'bteup', 'btech', 'bca', 'bba', 'mba',
+            'mca', 'bpharm', 'pharma', 'bpes', '1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th', 'dbgi'
+        }
+        specific_words = [
+            w for w in re.split(r'[^a-zA-Z0-9\u0900-\u097F]+', msg_lower)
+            if len(w) > 2 and w not in boilerplate
+        ]
+        matched_uploaded = [
+            n for n in uploaded_items
+            if any(sw in (n.get('title', '') + ' ' + n.get('content', '')).lower() for sw in specific_words)
+        ] if specific_words else uploaded_items
+        if matched_uploaded:
+            return format_notices(matched_uploaded, 'matching uploaded official documents & datasheets')
 
     # Exam/practical/result queries
     if any(w in msg_lower for w in ['exam', 'schedule', 'result', 'admit card', 'test', 'date sheet', 'time table', 'practical', 'viva', 'form', 'aktu', 'bteup', 'msu', '2027', 'bpharm', 'pharma']):
@@ -779,28 +955,130 @@ def home():
 def api_chat():
     data = request.get_json() or {}
     msg = data.get('message', '').strip()
+    session_id = data.get('session_id', 'default').strip() or 'default'
     if not msg:
         return jsonify({'reply': 'Please send a message.'})
-    reply = chat_response(msg)
-    return jsonify({'reply': reply})
+    reply, meta = chat_response(msg, session_id=session_id)
+    return jsonify({
+        'reply': reply,
+        'session_id': meta.get('session_id', session_id),
+        'history_url': meta.get('imagekit_url', ''),
+        'turn_count': meta.get('turn_count', 0),
+    })
 
 
 @app.route('/api/status', methods=['GET'])
 def api_status():
+    stats = get_storage_stats()
     return jsonify({
         'loading_complete': loading_complete,
-        'notices_loaded': len(notices),
+        'notices_loaded': len(notices) + len(uploaded_notices),
         'ml_model_loaded': model is not None,
         'faiss_index_loaded': index is not None,
         'gemini_configured': bool(get_gemini_api_key()),
+        'mongodb_connected': stats.get('mongodb_connected', False),
+        'imagekit_configured': stats.get('imagekit_configured', False),
+        'uploaded_docs_count': stats.get('uploaded_docs_count', 0),
+        'chat_archives_count': stats.get('chat_archives_count', 0),
     })
+
+
+@app.route('/api/imagekit-auth', methods=['GET'])
+def api_imagekit_auth():
+    return jsonify(generate_imagekit_auth())
+
+
+@app.route('/api/history', methods=['GET'])
+def api_history():
+    return jsonify({
+        'archives': list_chat_archives(limit=20),
+        'storage': get_storage_stats(),
+    })
+
+
+@app.route('/api/history/export', methods=['GET'])
+def api_history_export():
+    session_id = request.args.get('session_id', 'default')
+    fmt = request.args.get('format', 'md')
+    content_bytes, mimetype, filename = export_session_document(session_id, fmt=fmt)
+    return Response(
+        content_bytes,
+        mimetype=mimetype,
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )
+
+
+@app.route('/api/admin/docs', methods=['GET'])
+def api_admin_docs():
+    return jsonify({'docs': list_uploaded_documents(limit=25)})
+
+
+@app.route('/api/admin/upload', methods=['POST'])
+def api_admin_upload():
+    global uploaded_notices
+    expected_pw = os.getenv('ADMIN_PASSWORD', 'dbgi-admin').strip()
+
+    if request.content_type and 'application/json' in request.content_type:
+        body = request.get_json() or {}
+        password = (body.get('password') or '').strip()
+        title = (body.get('title') or '').strip()
+        category = (body.get('category') or 'Notice Board').strip()
+        imagekit_url = (body.get('imagekit_url') or '').strip()
+        imagekit_file_id = (body.get('imagekit_file_id') or '').strip()
+        filename = (body.get('filename') or 'notice.pdf').strip()
+        file_bytes = b''
+        if imagekit_url and requests is not None:
+            res = requests.get(imagekit_url, timeout=45)
+            if not res.ok:
+                return jsonify({'ok': False, 'error': f'Could not fetch uploaded file from ImageKit ({res.status_code}).'}), 400
+            file_bytes = res.content
+    else:
+        password = (request.form.get('password') or '').strip()
+        title = (request.form.get('title') or '').strip()
+        category = (request.form.get('category') or 'Notice Board').strip()
+        imagekit_url = (request.form.get('imagekit_url') or '').strip()
+        imagekit_file_id = (request.form.get('imagekit_file_id') or '').strip()
+        f = request.files.get('file')
+        if not f or not f.filename:
+            return jsonify({'ok': False, 'error': 'Please choose a PDF, image, or text notice file.'}), 400
+        filename = f.filename
+        file_bytes = f.read()
+
+    if password != expected_pw:
+        return jsonify({'ok': False, 'error': 'Invalid admin passcode.'}), 403
+    if not file_bytes:
+        return jsonify({'ok': False, 'error': 'Uploaded file is empty.'}), 400
+
+    api_key = get_gemini_api_key()
+    gemini_mm = (lambda parts: call_gemini_parts(parts, api_key, temperature=0.2, allow_search=False)) if api_key else None
+
+    try:
+        result = process_admin_document(
+            file_bytes=file_bytes,
+            filename=filename,
+            title=title or filename,
+            category=category,
+            imagekit_url=imagekit_url,
+            imagekit_file_id=imagekit_file_id,
+            gemini_multimodal_fn=gemini_mm,
+        )
+        uploaded_notices = load_uploaded_chunks_as_notices()
+        doc = result['doc']
+        return jsonify({
+            'ok': True,
+            'message': f"The data and documents for '{doc['title']}' ({doc['page_count']} pages) have been read, analyzed, and are ready to answer questions for anyone!",
+            'doc': doc,
+        })
+    except Exception as e:
+        print(f'[ERROR] Admin upload failed: {e}')
+        return jsonify({'ok': False, 'error': str(e)}), 500
 
 
 @app.route('/api/notices/latest', methods=['GET'])
 def get_latest_notices():
-    # Sort notices in descending chronological order
+    # Sort merged notices (admin-uploaded + base) in descending chronological order
     sorted_notices = sorted(
-        notices,
+        uploaded_notices + notices,
         key=lambda x: parse_notice_date(x.get('date', '')),
         reverse=True
     )

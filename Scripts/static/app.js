@@ -44,6 +44,17 @@ document.querySelectorAll('.theme-preset-btn').forEach(btn => {
 
 
 
+/* ─── Session Identity (Companion & ImageKit/MongoDB History) ───────────────── */
+function getOrCreateSessionId() {
+  let sid = localStorage.getItem('dbgi_session_id');
+  if (!sid) {
+    sid = 'sess_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+    localStorage.setItem('dbgi_session_id', sid);
+  }
+  return sid;
+}
+let sessionId = getOrCreateSessionId();
+
 /* ─── Status Poll ──────────────────────────────────────────────────────────── */
 async function checkStatus() {
   try {
@@ -53,10 +64,18 @@ async function checkStatus() {
       const parts = [];
       if (data.ml_model_loaded)   parts.push('Vector Search');
       if (data.gemini_configured) parts.push('Gemini AI');
+      if (data.mongodb_connected) parts.push('MongoDB');
       if (!parts.length)          parts.push('Keyword Search');
 
       statusDot.className  = 'status-dot online';
       statusText.textContent = `Online · ${parts.join(' + ')}`;
+
+      const storageMeta = document.getElementById('storage-meta');
+      if (storageMeta) {
+        const dbTag = data.mongodb_connected ? 'MongoDB' : 'Local';
+        const ikTag = data.imagekit_configured ? 'ImageKit' : 'Disk';
+        storageMeta.textContent = `Store: ${dbTag} + ${ikTag} · ${data.chat_archives_count || 0} chats · ${data.uploaded_docs_count || 0} docs`;
+      }
     } else {
       statusDot.className  = 'status-dot';
       statusText.textContent = `Loading data (${data.notices_loaded} notices)...`;
@@ -206,10 +225,12 @@ function renderWelcome() {
 }
 renderWelcome();
 
-/* ─── Clear Chat Action ─────────────────────────────────────────────────────── */
+/* ─── Clear Chat Action (Starts New Companion Session) ─────────────────────── */
 const clearChatBtn = document.getElementById('clear-chat');
 if (clearChatBtn) {
   clearChatBtn.addEventListener('click', () => {
+    localStorage.removeItem('dbgi_session_id');
+    sessionId = getOrCreateSessionId();
     messagesEl.style.opacity = '0';
     messagesEl.style.transform = 'translateY(12px)';
     setTimeout(() => {
@@ -218,6 +239,160 @@ if (clearChatBtn) {
       messagesEl.style.transform = 'none';
       renderWelcome();
     }, 300);
+  });
+}
+
+/* ─── Chat History Export (.md / .txt / .docx) ───────────────────────────────── */
+document.querySelectorAll('.export-pill').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const fmt = btn.dataset.fmt || 'md';
+    window.open(`/api/history/export?session_id=${encodeURIComponent(sessionId)}&format=${encodeURIComponent(fmt)}`, '_blank');
+  });
+});
+
+/* ─── Admin Upload Modal & Hindi/English PDF Analyzer ────────────────────────── */
+const adminModal      = document.getElementById('admin-modal');
+const openAdminBtn    = document.getElementById('open-admin-upload');
+const closeAdminBtn   = document.getElementById('close-admin-modal');
+const adminForm       = document.getElementById('admin-upload-form');
+const uploadProgress  = document.getElementById('upload-progress');
+const uploadProgTitle = document.getElementById('upload-progress-title');
+const uploadProgSub   = document.getElementById('upload-progress-sub');
+const uploadResult    = document.getElementById('upload-result');
+const uploadedDocsEl  = document.getElementById('uploaded-docs-list');
+const uploadSubmitBtn = document.getElementById('upload-submit-btn');
+
+async function loadUploadedDocs() {
+  if (!uploadedDocsEl) return;
+  try {
+    const res = await fetch('/api/admin/docs');
+    const data = await res.json();
+    const docs = data.docs || [];
+    if (!docs.length) {
+      uploadedDocsEl.innerHTML = '<div class="uploaded-doc-empty">No admin notices uploaded yet.</div>';
+      return;
+    }
+    uploadedDocsEl.innerHTML = docs.map(d => `
+      <div class="uploaded-doc-item">
+        <div>
+          <strong>${d.title}</strong>
+          <div class="uploaded-doc-meta">${d.category} · ${d.page_count || 1} page(s) · ${d.date || ''}</div>
+        </div>
+        ${d.imagekit_url ? `<a href="${d.imagekit_url}" target="_blank" rel="noopener noreferrer">Open PDF</a>` : ''}
+      </div>
+    `).join('');
+  } catch {
+    uploadedDocsEl.innerHTML = '<div class="uploaded-doc-empty">Could not load uploaded documents.</div>';
+  }
+}
+
+if (openAdminBtn && adminModal) {
+  openAdminBtn.addEventListener('click', () => {
+    adminModal.classList.add('open');
+    adminModal.setAttribute('aria-hidden', 'false');
+    loadUploadedDocs();
+  });
+}
+if (closeAdminBtn && adminModal) {
+  closeAdminBtn.addEventListener('click', () => {
+    adminModal.classList.remove('open');
+    adminModal.setAttribute('aria-hidden', 'true');
+  });
+}
+if (adminModal) {
+  adminModal.addEventListener('click', e => {
+    if (e.target === adminModal) {
+      adminModal.classList.remove('open');
+      adminModal.setAttribute('aria-hidden', 'true');
+    }
+  });
+}
+
+async function uploadDirectToImageKit(file) {
+  const authRes = await fetch('/api/imagekit-auth');
+  const auth = await authRes.json();
+  if (!auth.configured) return null;
+
+  const ikForm = new FormData();
+  ikForm.append('file', file);
+  ikForm.append('fileName', `admin_${Date.now()}_${file.name}`);
+  ikForm.append('folder', '/dbgi_admin_notices');
+  ikForm.append('publicKey', auth.publicKey);
+  ikForm.append('signature', auth.signature);
+  ikForm.append('expire', String(auth.expire));
+  ikForm.append('token', auth.token);
+
+  const ikRes = await fetch('https://upload.imagekit.io/api/v1/files/upload', { method: 'POST', body: ikForm });
+  if (!ikRes.ok) throw new Error(`ImageKit upload failed (${ikRes.status})`);
+  return await ikRes.json();
+}
+
+if (adminForm) {
+  adminForm.addEventListener('submit', async e => {
+    e.preventDefault();
+    const password = document.getElementById('admin-password').value.trim();
+    const title    = document.getElementById('admin-title').value.trim();
+    const category = document.getElementById('admin-category').value;
+    const fileEl   = document.getElementById('admin-file');
+    const file     = fileEl.files[0];
+    if (!file) return;
+
+    uploadSubmitBtn.disabled = true;
+    uploadResult.style.display = 'none';
+    uploadProgress.style.display = 'flex';
+    uploadProgTitle.textContent = 'Uploading & preparing document...';
+    uploadProgSub.textContent = 'Processing pages (Hindi/English dates & tables). Please wait...';
+
+    try {
+      let apiRes;
+      // Direct browser -> ImageKit upload bypasses Vercel's 4.5 MB request body limit
+      const ikData = await uploadDirectToImageKit(file).catch(() => null);
+      if (ikData && ikData.url) {
+        uploadProgTitle.textContent = 'AI is reading & indexing pages...';
+        uploadProgSub.textContent = 'Uploaded to ImageKit CDN! Analyzing pages with AI now...';
+        apiRes = await fetch('/api/admin/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            password,
+            title,
+            category,
+            filename: file.name,
+            imagekit_url: ikData.url,
+            imagekit_file_id: ikData.fileId || '',
+          }),
+        });
+      } else {
+        uploadProgTitle.textContent = 'AI is reading & indexing pages...';
+        const fd = new FormData();
+        fd.append('password', password);
+        fd.append('title', title);
+        fd.append('category', category);
+        fd.append('file', file);
+        apiRes = await fetch('/api/admin/upload', { method: 'POST', body: fd });
+      }
+
+      const data = await apiRes.json();
+      uploadProgress.style.display = 'none';
+      if (!apiRes.ok || !data.ok) {
+        uploadResult.className = 'upload-result error';
+        uploadResult.textContent = `❌ ${data.error || 'Upload failed.'}`;
+      } else {
+        uploadResult.className = 'upload-result success';
+        uploadResult.textContent = `✅ ${data.message}`;
+        adminForm.reset();
+        loadUploadedDocs();
+        checkStatus();
+      }
+      uploadResult.style.display = 'block';
+    } catch (err) {
+      uploadProgress.style.display = 'none';
+      uploadResult.className = 'upload-result error';
+      uploadResult.textContent = `❌ Error: ${err.message}`;
+      uploadResult.style.display = 'block';
+    } finally {
+      uploadSubmitBtn.disabled = false;
+    }
   });
 }
 
@@ -512,7 +687,7 @@ async function sendMessage() {
     const res = await fetch('/api/chat', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
-      body:    JSON.stringify({ message: text }),
+      body:    JSON.stringify({ message: text, session_id: sessionId }),
       signal,
     });
     removeLoading();
@@ -523,6 +698,7 @@ async function sendMessage() {
       const data = await res.json();
       const reply = data.reply || 'I received an empty response. Please try again.';
       await streamBotMessage(reply);
+      checkStatus();
     }
   } catch (err) {
     removeLoading();

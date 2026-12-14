@@ -1,9 +1,8 @@
 flask
-openai
-chardet
 requests
-faiss-cpu
-sentence-transformers
-numpy
-torch
+pymongo
+dnspython
+pypdf
+python-docx
+chardet
 gunicorn
