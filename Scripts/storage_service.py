@@ -63,6 +63,22 @@ def extract_keywords(text: str, max_terms: int = 12) -> list:
 
 _mongo_client = None
 _mongo_db = None
+_mongo_retry_after = 0.0
+
+
+def _reset_db(reason=None):
+    """Reset cached MongoDB handle and apply short backoff so outages stay fast and crash-free."""
+    global _mongo_client, _mongo_db, _mongo_retry_after
+    if reason:
+        print(f'[WARN] MongoDB unavailable, falling back cleanly: {reason}')
+    if _mongo_client is not None:
+        try:
+            _mongo_client.close()
+        except Exception:
+            pass
+    _mongo_client = None
+    _mongo_db = None
+    _mongo_retry_after = time.time() + 30.0
 
 
 def _get_mongo_uri() -> str:
@@ -74,15 +90,17 @@ def is_mongodb_configured() -> bool:
 
 
 def get_db():
-    global _mongo_client, _mongo_db
+    global _mongo_client, _mongo_db, _mongo_retry_after
     if not is_mongodb_configured():
         return None
     if _mongo_db is not None:
         return _mongo_db
+    if time.time() < _mongo_retry_after:
+        return None
     try:
         uri = _get_mongo_uri()
         db_name = os.getenv('MONGODB_DB_NAME', 'dbgi_assistant').strip() or 'dbgi_assistant'
-        _mongo_client = MongoClient(uri, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
+        _mongo_client = MongoClient(uri, serverSelectionTimeoutMS=4000, connectTimeoutMS=4000)
         _mongo_db = _mongo_client[db_name]
         # Ensure lightweight indexes (idempotent)
         _mongo_db.chat_archives.create_index('session_id', unique=True)
@@ -93,9 +111,7 @@ def get_db():
         print(f'[DB] Connected to MongoDB database: {db_name}')
         return _mongo_db
     except Exception as e:
-        print(f'[WARN] MongoDB unavailable, using local fallback store: {e}')
-        _mongo_client = None
-        _mongo_db = None
+        _reset_db(e)
         return None
 
 
@@ -262,8 +278,12 @@ def save_chat_turn(session_id: str, user_msg: str, assistant_reply: str) -> dict
     db = get_db()
     existing_doc = None
     if db is not None:
-        existing_doc = db.chat_archives.find_one({'session_id': safe_sid}, {'_id': 0})
-    else:
+        try:
+            existing_doc = db.chat_archives.find_one({'session_id': safe_sid}, {'_id': 0})
+        except Exception as e:
+            _reset_db(e)
+            db = None
+    if existing_doc is None:
         local_index = _read_local_json('chat_archives.json', {})
         existing_doc = local_index.get(safe_sid)
 
@@ -305,12 +325,15 @@ def save_chat_turn(session_id: str, user_msg: str, assistant_reply: str) -> dict
         'updated_at': datetime.now().isoformat(timespec='seconds'),
     }
 
+    local_index = _read_local_json('chat_archives.json', {})
+    local_index[safe_sid] = meta
+    _write_local_json('chat_archives.json', local_index)
+
     if db is not None:
-        db.chat_archives.update_one({'session_id': safe_sid}, {'$set': meta}, upsert=True)
-    else:
-        local_index = _read_local_json('chat_archives.json', {})
-        local_index[safe_sid] = meta
-        _write_local_json('chat_archives.json', local_index)
+        try:
+            db.chat_archives.update_one({'session_id': safe_sid}, {'$set': meta}, upsert=True)
+        except Exception as e:
+            _reset_db(e)
 
     return meta
 
@@ -319,7 +342,14 @@ def get_current_session_text(session_id: str) -> str:
     """Return only the current session's recent turns so another user's session never leaks course/sem."""
     safe_sid = re.sub(r'[^a-zA-Z0-9_-]', '_', session_id or 'default')[:64]
     db = get_db()
-    current_doc = db.chat_archives.find_one({'session_id': safe_sid}, {'_id': 0}) if db is not None else _read_local_json('chat_archives.json', {}).get(safe_sid)
+    current_doc = None
+    if db is not None:
+        try:
+            current_doc = db.chat_archives.find_one({'session_id': safe_sid}, {'_id': 0})
+        except Exception as e:
+            _reset_db(e)
+    if current_doc is None:
+        current_doc = _read_local_json('chat_archives.json', {}).get(safe_sid)
     if not current_doc:
         return ''
     curr_turns = _get_session_turns(safe_sid, current_doc)
@@ -336,15 +366,20 @@ def get_relevant_history_context(session_id: str, query: str) -> str:
     past_docs = []
 
     if db is not None:
-        current_doc = db.chat_archives.find_one({'session_id': safe_sid}, {'_id': 0})
-        if query_kws:
-            past_docs = list(
-                db.chat_archives.find(
-                    {'session_id': {'$ne': safe_sid}, 'keywords': {'$in': query_kws}},
-                    {'_id': 0},
-                ).sort('updated_at', DESCENDING).limit(2)
-            )
-    else:
+        try:
+            current_doc = db.chat_archives.find_one({'session_id': safe_sid}, {'_id': 0})
+            if query_kws:
+                past_docs = list(
+                    db.chat_archives.find(
+                        {'session_id': {'$ne': safe_sid}, 'keywords': {'$in': query_kws}},
+                        {'_id': 0},
+                    ).sort('updated_at', DESCENDING).limit(2)
+                )
+        except Exception as e:
+            _reset_db(e)
+            db = None
+
+    if db is None:
         local_index = _read_local_json('chat_archives.json', {})
         current_doc = local_index.get(safe_sid)
         if query_kws:
@@ -386,7 +421,10 @@ def get_relevant_history_context(session_id: str, query: str) -> str:
 def list_chat_archives(limit: int = 15) -> list:
     db = get_db()
     if db is not None:
-        return list(db.chat_archives.find({}, {'_id': 0}).sort('updated_at', DESCENDING).limit(limit))
+        try:
+            return list(db.chat_archives.find({}, {'_id': 0}).sort('updated_at', DESCENDING).limit(limit))
+        except Exception as e:
+            _reset_db(e)
     local_index = _read_local_json('chat_archives.json', {})
     items = list(local_index.values())
     items.sort(key=lambda x: x.get('updated_at', ''), reverse=True)
@@ -397,7 +435,14 @@ def export_session_document(session_id: str, fmt: str = 'md'):
     """Export a session's transcript (fetched from ImageKit or local store) as .md, .txt, or .docx."""
     safe_sid = re.sub(r'[^a-zA-Z0-9_-]', '_', session_id or 'default')[:64]
     db = get_db()
-    doc_meta = db.chat_archives.find_one({'session_id': safe_sid}, {'_id': 0}) if db is not None else _read_local_json('chat_archives.json', {}).get(safe_sid)
+    doc_meta = None
+    if db is not None:
+        try:
+            doc_meta = db.chat_archives.find_one({'session_id': safe_sid}, {'_id': 0})
+        except Exception as e:
+            _reset_db(e)
+    if doc_meta is None:
+        doc_meta = _read_local_json('chat_archives.json', {}).get(safe_sid)
     turns = _get_session_turns(safe_sid, doc_meta)
     keywords = (doc_meta or {}).get('keywords', [])
     md_text = _format_transcript_markdown(safe_sid, turns, keywords)
@@ -442,15 +487,17 @@ def get_cached_faq_reply(query: str) -> str:
         return ''
     db = get_db()
     if db is not None:
-        hit = db.faq_cache.find_one({'query_norm': norm}, {'_id': 0})
-        if hit and hit.get('reply'):
-            db.faq_cache.update_one({'query_norm': norm}, {'$inc': {'hits': 1}})
-            return hit['reply']
-    else:
-        cache = _read_local_json('faq_cache.json', {})
-        hit = cache.get(norm)
-        if hit and hit.get('reply'):
-            return hit['reply']
+        try:
+            hit = db.faq_cache.find_one({'query_norm': norm}, {'_id': 0})
+            if hit and hit.get('reply'):
+                db.faq_cache.update_one({'query_norm': norm}, {'$inc': {'hits': 1}})
+                return hit['reply']
+        except Exception as e:
+            _reset_db(e)
+    cache = _read_local_json('faq_cache.json', {})
+    hit = cache.get(norm)
+    if hit and hit.get('reply'):
+        return hit['reply']
     return ''
 
 
@@ -465,44 +512,95 @@ def save_faq_cache(query: str, reply: str):
         'hits': 1,
         'updated_at': datetime.now().isoformat(timespec='seconds'),
     }
+    cache = _read_local_json('faq_cache.json', {})
+    cache[norm] = entry
+    _write_local_json('faq_cache.json', cache)
+
     db = get_db()
     if db is not None:
-        db.faq_cache.update_one({'query_norm': norm}, {'$set': entry}, upsert=True)
-    else:
-        cache = _read_local_json('faq_cache.json', {})
-        cache[norm] = entry
-        _write_local_json('faq_cache.json', cache)
+        try:
+            db.faq_cache.update_one({'query_norm': norm}, {'$set': entry}, upsert=True)
+        except Exception as e:
+            _reset_db(e)
+
+
+def clear_faq_cache():
+    """Invalidate cached FAQ answers whenever an admin uploads a new official document."""
+    _write_local_json('faq_cache.json', {})
+    db = get_db()
+    if db is not None:
+        try:
+            db.faq_cache.delete_many({})
+        except Exception as e:
+            _reset_db(e)
 
 
 # ─── Admin-Uploaded Documents & Searchable Chunks ─────────────────────────────
 
+def _fetch_imagekit_docs_manifest() -> dict:
+    """Fallback cloud read from ImageKit manifest JSON when MongoDB is unavailable."""
+    cfg = get_imagekit_config()
+    if not cfg['url_endpoint']:
+        return {}
+    raw = fetch_text_from_url(f"{cfg['url_endpoint']}/dbgi_admin_notices/admin_docs_manifest.json", timeout=6)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def save_uploaded_document(doc_meta: dict, chunks: list):
-    """Persist uploaded document metadata and searchable page chunks to MongoDB (or local fallback)."""
+    """Persist uploaded document metadata and chunks to local mirror, MongoDB, and ImageKit manifest."""
+    docs = [d for d in _read_local_json('uploaded_docs.json', []) if d.get('doc_id') != doc_meta['doc_id']]
+    docs.insert(0, doc_meta)
+    _write_local_json('uploaded_docs.json', docs)
+
+    all_chunks = [c for c in _read_local_json('doc_chunks.json', []) if c.get('doc_id') != doc_meta['doc_id']]
+    all_chunks = list(chunks) + all_chunks
+    _write_local_json('doc_chunks.json', all_chunks)
+
     db = get_db()
     if db is not None:
-        db.uploaded_docs.update_one({'doc_id': doc_meta['doc_id']}, {'$set': doc_meta}, upsert=True)
-        db.doc_chunks.delete_many({'doc_id': doc_meta['doc_id']})
-        if chunks:
-            db.doc_chunks.insert_many([dict(c) for c in chunks])
-    else:
-        docs = _read_local_json('uploaded_docs.json', [])
-        docs = [d for d in docs if d.get('doc_id') != doc_meta['doc_id']]
-        docs.insert(0, doc_meta)
-        _write_local_json('uploaded_docs.json', docs)
+        try:
+            db.uploaded_docs.update_one({'doc_id': doc_meta['doc_id']}, {'$set': doc_meta}, upsert=True)
+            db.doc_chunks.delete_many({'doc_id': doc_meta['doc_id']})
+            if chunks:
+                db.doc_chunks.insert_many([dict(c) for c in chunks])
+            docs = list(db.uploaded_docs.find({}, {'_id': 0}).sort('created_at', DESCENDING).limit(50))
+            all_chunks = list(db.doc_chunks.find({}, {'_id': 0}).sort('created_at', DESCENDING).limit(200))
+            _write_local_json('uploaded_docs.json', docs)
+            _write_local_json('doc_chunks.json', all_chunks)
+        except Exception as e:
+            _reset_db(e)
 
-        all_chunks = _read_local_json('doc_chunks.json', [])
-        all_chunks = [c for c in all_chunks if c.get('doc_id') != doc_meta['doc_id']]
-        all_chunks = chunks + all_chunks
-        _write_local_json('doc_chunks.json', all_chunks)
+    if is_imagekit_configured():
+        try:
+            manifest_bytes = json.dumps({'docs': docs, 'chunks': all_chunks}, ensure_ascii=False).encode('utf-8')
+            upload_to_imagekit(manifest_bytes, 'admin_docs_manifest.json', folder='/dbgi_admin_notices', overwrite=True)
+        except Exception as e:
+            print(f'[WARN] ImageKit docs manifest sync failed: {e}')
 
 
 def load_uploaded_chunks_as_notices() -> list:
     """Return all admin-uploaded document chunks formatted like notice_dataset records."""
+    chunks = []
     db = get_db()
     if db is not None:
-        chunks = list(db.doc_chunks.find({}, {'_id': 0}).sort('created_at', DESCENDING).limit(200))
-    else:
+        try:
+            chunks = list(db.doc_chunks.find({}, {'_id': 0}).sort('created_at', DESCENDING).limit(200))
+        except Exception as e:
+            _reset_db(e)
+
+    if not chunks:
         chunks = _read_local_json('doc_chunks.json', [])
+    if not chunks and is_imagekit_configured():
+        manifest = _fetch_imagekit_docs_manifest()
+        chunks = manifest.get('chunks', []) or []
+        if chunks:
+            _write_local_json('doc_chunks.json', chunks)
 
     out = []
     for c in chunks:
@@ -518,24 +616,40 @@ def load_uploaded_chunks_as_notices() -> list:
 
 
 def list_uploaded_documents(limit: int = 20) -> list:
+    docs = []
     db = get_db()
     if db is not None:
-        return list(db.uploaded_docs.find({}, {'_id': 0}).sort('created_at', DESCENDING).limit(limit))
-    docs = _read_local_json('uploaded_docs.json', [])
+        try:
+            docs = list(db.uploaded_docs.find({}, {'_id': 0}).sort('created_at', DESCENDING).limit(limit))
+        except Exception as e:
+            _reset_db(e)
+
+    if not docs:
+        docs = _read_local_json('uploaded_docs.json', [])
+    if not docs and is_imagekit_configured():
+        manifest = _fetch_imagekit_docs_manifest()
+        docs = manifest.get('docs', []) or []
+        if docs:
+            _write_local_json('uploaded_docs.json', docs)
+
     return docs[:limit]
 
 
 def get_storage_stats() -> dict:
     db = get_db()
     if db is not None:
-        return {
-            'mongodb_connected': True,
-            'imagekit_configured': is_imagekit_configured(),
-            'chat_archives_count': db.chat_archives.count_documents({}),
-            'uploaded_docs_count': db.uploaded_docs.count_documents({}),
-            'doc_chunks_count': db.doc_chunks.count_documents({}),
-            'faq_cache_count': db.faq_cache.count_documents({}),
-        }
+        try:
+            return {
+                'mongodb_connected': True,
+                'imagekit_configured': is_imagekit_configured(),
+                'chat_archives_count': db.chat_archives.count_documents({}),
+                'uploaded_docs_count': db.uploaded_docs.count_documents({}),
+                'doc_chunks_count': db.doc_chunks.count_documents({}),
+                'faq_cache_count': db.faq_cache.count_documents({}),
+            }
+        except Exception as e:
+            _reset_db(e)
+
     return {
         'mongodb_connected': False,
         'imagekit_configured': is_imagekit_configured(),

@@ -21,6 +21,7 @@ if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
 from Scripts.storage_service import (
+    clear_faq_cache,
     export_session_document,
     generate_imagekit_auth,
     get_cached_faq_reply,
@@ -408,18 +409,19 @@ def generate_gemini_response(message: str, context: str, history_context: str = 
         "1. TEMPORAL HONESTY: Compare each notice's date and schedule window against today's date ({today_str}). "
         "Notices from Nov–Dec 2026 and schedules for April–May 2027 represent current 2026–27 and upcoming 2027 exams; "
         "older notices before November 2026 (such as April–June 2026) are past/archived and must NOT be described as 'upcoming'.\n"
-        "2. AKTU EXAM PRIORITY RULE: Whenever the student asks about AKTU examinations or schedules, ALWAYS lead with the current Odd Semester (2026–27) status first:\n"
-        "   - Clearly highlight that AKTU Odd Semester exam dates are **YET TO BE DECLARED**.\n"
-        "   - Clearly highlight that **exam forms are STILL OPEN** (extended until December 11, 2026 via the Samarth Portal for 1st-year & lateral-entry students) — advise any students who have not yet filled their respective exam forms (for **B.Tech, B.Pharm**, etc.) to complete them before the deadline.\n"
+        "2. AKTU EXAM PRIORITY RULE: Whenever the student asks about AKTU examinations or schedules, ALWAYS check first whether any [ADMIN-UPLOADED OFFICIAL NOTICE] in context has newer dates/deadlines. Otherwise lead with the Odd Semester (2026–27) status:\n"
+        "   - Clearly highlight that AKTU Odd Semester exam dates are **YET TO BE DECLARED** (unless a newer uploaded official notice states otherwise).\n"
+        "   - Clearly highlight that **exam forms are STILL OPEN** (extended until December 11, 2026 via the Samarth Portal, or any newer extended deadline stated in an uploaded official notice) — advise students who have not yet filled their exam forms (for **B.Tech, B.Pharm**, etc.) to complete them before the deadline.\n"
         "   - Present Odd Sem (2026–27) and Even Sem (2027) schedules & practical windows in a structured Markdown table.\n"
-        "3. MSU EXAM PRIORITY RULE: Whenever the student asks about MSU (Maa Shakumbhari University, Saharanpur) exams, clarify that MSU exam dates are **ALREADY DECLARED** — with 1st-semester exams (BCA, B.P.E.S., BBA, B.Sc. CS, etc.) beginning **December 12, 2026** and 3rd/5th-semester exams running Nov 17 – Dec 30, 2026 — and organize the details in a structured Markdown table.\n"
+        "3. MSU EXAM PRIORITY RULE: Whenever the student asks about MSU (Maa Shakumbhari University, Saharanpur) exams, check any uploaded notice first, otherwise clarify that MSU exam dates are **ALREADY DECLARED** — with 1st-semester exams (BCA, B.P.E.S., BBA, B.Sc. CS, etc.) beginning **December 12, 2026** and 3rd/5th-semester exams running Nov 17 – Dec 30, 2026 — and organize the details in a structured Markdown table.\n"
         "4. VERBATIM URLS ONLY: When linking to a notice or portal, copy the exact URL verbatim from the 'Official URL/Link:' or 'Details:' fields in the provided context. "
         "NEVER modify, blend, or invent URLs.\n"
         "5. COMPANION MEMORY & UNIVERSAL COURSE/SEM CLARIFICATION: Use the provided CONVERSATION & PAST SESSION MEMORY (if present) to remember the student's course/year/previous questions so replies feel personal, consistent, and supportive. "
         "Remember: DBGI covers EVERY branch, EVERY course (B.Tech, B.Pharm, BCA, BBA, MBA, MCA, Diploma/Polytechnic, B.P.E.S., B.A., B.Sc., B.Com., LL.B., etc.), and EVERY semester (1st–8th Sem). Never assume the student is B.Tech 4th year unless they tell you. "
         "Whenever a student asks specifically for exam dates or exam result dates without having provided both their course/branch and semester (either in this message or earlier in conversation history), politely ask them which course/branch and semester they are asking for.\n"
-        "6. NO INVENTED NOTICE DETAILS: If a notice's Details field is brief or empty, summarize only what is stated in the title/date/category and give the verbatim link.\n"
-        "7. GENERAL / ACADEMIC QUESTIONS: For general knowledge, study advice, career tips, or concepts not tied to a specific DBGI notice, answer clearly using your general knowledge.\n\n"
+        "6. ADMIN-UPLOADED OFFICIAL NOTICES OVERRIDE OLDER DATA: Any notice labeled [ADMIN-UPLOADED OFFICIAL NOTICE] in the context is an authoritative notice uploaded directly by the college admin and SUPERSEDES older dataset entries or default dates above whenever they conflict. Always quote exact dates, fees, and rules from it when relevant.\n"
+        "7. NO INVENTED NOTICE DETAILS: If a notice's Details field is brief or empty, summarize only what is stated in the title/date/category and give the verbatim link.\n"
+        "8. GENERAL / ACADEMIC QUESTIONS: For general knowledge, study advice, career tips, or concepts not tied to a specific DBGI notice, answer clearly using your general knowledge.\n\n"
         "RESPONSE FORMAT:\n"
         "- Always use clean Markdown tables (`| Column | Column |`) for schedules, comparisons, and deadlines.\n"
         "- Use short headings (`###`), concise bullet points (`- `), **bold** emphasis, and clickable `[Link Text](URL)` links.\n\n"
@@ -612,18 +614,24 @@ def search_relevant_notices(query: str, top_k: int = 6) -> list:
     else:
         candidates = basic_search(query, candidate_k)
 
-    # Always search admin-uploaded Hindi/English document chunks and merge seamlessly
+    # Always search admin-uploaded Hindi/English document chunks and keep top uploaded matches in context
     if uploaded_notices:
-        uploaded_hits = _score_notices_list(query, uploaded_notices, top_k=min(top_k, len(uploaded_notices)))
-        # Deduplicate while giving uploaded admin documents priority visibility
+        uploaded_hits = _score_notices_list(query, uploaded_notices, top_k=min(4, len(uploaded_notices)))
+        if len(uploaded_hits) < 2:
+            existing_sigs = {(x.get('title', ''), x.get('source', '')) for x in uploaded_hits}
+            for u in uploaded_notices[:2]:
+                d = _notice_to_dict(u)
+                if (d.get('title', ''), d.get('source', '')) not in existing_sigs:
+                    uploaded_hits.append(d)
+        reranked_base = _rerank_by_recency(query, candidates, top_k)
         seen = set()
-        merged = []
-        for item in uploaded_hits + candidates:
+        final_list = []
+        for item in uploaded_hits[:3] + reranked_base:
             sig = (item.get('title', ''), item.get('source', ''))
             if sig not in seen:
                 seen.add(sig)
-                merged.append(item)
-        candidates = merged
+                final_list.append(item)
+        return final_list[:max(top_k, 8)]
 
     return _rerank_by_recency(query, candidates, top_k)
 
@@ -685,7 +693,8 @@ def build_context(notices_data: list) -> str:
         return ''
     ctx = 'Relevant college notices and information:\n\n'
     for i, n in enumerate(notices_data, 1):
-        ctx += f'{i}. {n["title"]}\n'
+        prefix = '[ADMIN-UPLOADED OFFICIAL NOTICE — SUPERSEDES OLDER DATES IF DIFFERENT] ' if str(n.get('source', '')).startswith('uploaded:') else ''
+        ctx += f'{i}. {prefix}{n["title"]}\n'
         if n.get('date'):
             ctx += f'   Date: {n["date"]}\n'
         if n.get('category'):
@@ -1010,7 +1019,11 @@ def api_history_export():
 
 @app.route('/api/admin/docs', methods=['GET'])
 def api_admin_docs():
-    return jsonify({'docs': list_uploaded_documents(limit=25)})
+    global uploaded_notices
+    docs = list_uploaded_documents(limit=25)
+    if docs and not uploaded_notices:
+        uploaded_notices = load_uploaded_chunks_as_notices()
+    return jsonify({'docs': docs})
 
 
 @app.route('/api/admin/upload', methods=['POST'])
@@ -1063,6 +1076,7 @@ def api_admin_upload():
             gemini_multimodal_fn=gemini_mm,
         )
         uploaded_notices = load_uploaded_chunks_as_notices()
+        clear_faq_cache()
         doc = result['doc']
         return jsonify({
             'ok': True,

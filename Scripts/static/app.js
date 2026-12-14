@@ -266,6 +266,7 @@ async function loadUploadedDocs() {
   if (!uploadedDocsEl) return;
   try {
     const res = await fetch('/api/admin/docs');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const docs = data.docs || [];
     if (!docs.length) {
@@ -278,10 +279,11 @@ async function loadUploadedDocs() {
           <strong>${d.title}</strong>
           <div class="uploaded-doc-meta">${d.category} · ${d.page_count || 1} page(s) · ${d.date || ''}</div>
         </div>
-        ${d.imagekit_url ? `<a href="${d.imagekit_url}" target="_blank" rel="noopener noreferrer">Open PDF</a>` : ''}
+        ${d.imagekit_url ? `<a href="${d.imagekit_url}" target="_blank" rel="noopener noreferrer">Open File</a>` : ''}
       </div>
     `).join('');
-  } catch {
+  } catch (err) {
+    console.error('Failed to load uploaded docs:', err);
     uploadedDocsEl.innerHTML = '<div class="uploaded-doc-empty">Could not load uploaded documents.</div>';
   }
 }
@@ -313,9 +315,10 @@ async function uploadDirectToImageKit(file) {
   const auth = await authRes.json();
   if (!auth.configured) return null;
 
+  const cleanName = file.name.replace(/\.(crdownload|part|tmp)$/i, '');
   const ikForm = new FormData();
   ikForm.append('file', file);
-  ikForm.append('fileName', `admin_${Date.now()}_${file.name}`);
+  ikForm.append('fileName', `admin_${Date.now()}_${cleanName}`);
   ikForm.append('folder', '/dbgi_admin_notices');
   ikForm.append('publicKey', auth.publicKey);
   ikForm.append('signature', auth.signature);

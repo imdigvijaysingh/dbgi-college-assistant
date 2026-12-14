@@ -178,7 +178,7 @@
         <h2 id="admin-modal-title">📤 Admin Notice & Datasheet Upload</h2>
         <button class="modal-close" id="close-admin-modal" type="button" aria-label="Close">&times;</button>
       </div>
-      <p class="modal-desc">Upload 20–30 page Hindi or English exam datasheets, notices, or circulars (.pdf, .txt, .png, .jpg). The AI reads every page and updates live answers immediately.</p>
+      <p class="modal-desc">Upload 20–30 page Hindi or English exam datasheets, notices, or circulars (.pdf, .docx, .txt, .png, .jpg). The AI reads every page and updates live answers immediately.</p>
       <form id="admin-upload-form" class="admin-form">
         <label class="form-field">
           <span>Admin Passcode</span>
@@ -200,8 +200,8 @@
           </select>
         </label>
         <label class="form-field">
-          <span>Select File (PDF, Image, or Text)</span>
-          <input type="file" id="admin-file" accept=".pdf,.txt,.md,.png,.jpg,.jpeg,.webp" required />
+          <span>Select File (PDF, Word DOCX, Image, or Text)</span>
+          <input type="file" id="admin-file" accept=".pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp" required />
         </label>
         <button type="submit" class="upload-submit-btn" id="upload-submit-btn">Upload & Analyze with AI</button>
       </form>
@@ -223,7 +223,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 
 </html>

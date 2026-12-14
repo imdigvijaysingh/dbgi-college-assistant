@@ -13,7 +13,19 @@ except ImportError:
     PdfReader = None
     PdfWriter = None
 
+try:
+    from docx import Document as DocxDocument
+except ImportError:
+    DocxDocument = None
+
 from Scripts.storage_service import extract_keywords, save_uploaded_document, upload_to_imagekit
+
+
+def _looks_like_hindi_heavy(text: str) -> bool:
+    s = text or ''
+    hindi_chars = len(re.findall(r'[\u0900-\u097F]', s))
+    ascii_words = len(re.findall(r'\b[a-zA-Z]{3,}\b', s))
+    return hindi_chars >= 20 and ascii_words < 25
 
 
 def _looks_like_clean_text(text: str) -> bool:
@@ -61,8 +73,16 @@ def process_admin_document(
 ) -> dict:
     """Upload raw file to ImageKit (if needed), parse pages (Hindi/English), and index searchable chunks in MongoDB."""
     doc_id = f"doc_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-    safe_name = re.sub(r'[^a-zA-Z0-9._-]', '_', filename or 'notice.pdf')
+    cleaned_filename = re.sub(r'\.(crdownload|part|tmp)$', '', filename or 'notice.pdf', flags=re.IGNORECASE)
+    safe_name = re.sub(r'[^a-zA-Z0-9._-]', '_', cleaned_filename)
     ext = os.path.splitext(safe_name)[1].lower()
+    header = file_bytes.lstrip()[:16]
+    is_pdf = (ext == '.pdf') or header.startswith(b'%PDF-')
+    is_docx = (ext == '.docx')
+    is_image = ext in ('.png', '.jpg', '.jpeg', '.webp') or header.startswith(b'\x89PNG') or header.startswith(b'\xff\xd8\xff')
+    if is_pdf and not safe_name.lower().endswith('.pdf'):
+        safe_name += '.pdf'
+    clean_title = re.sub(r'\.(crdownload|part|tmp)$', '', (title or safe_name).strip(), flags=re.IGNORECASE)
     today_str = datetime.now().strftime('%B %d, %Y')
 
     # Upload to ImageKit if not already uploaded directly from browser
@@ -76,7 +96,7 @@ def process_admin_document(
     page_count = 1
     now_iso = datetime.now().isoformat(timespec='seconds')
 
-    if ext == '.pdf' and PdfReader is not None:
+    if is_pdf and PdfReader is not None:
         reader = PdfReader(io.BytesIO(file_bytes))
         page_count = len(reader.pages)
         # Process up to 35 pages in batches of 5 pages so 20-30 page datasheets stay fast & within serverless timeouts
@@ -94,7 +114,7 @@ def process_admin_document(
             combined_pypdf = '\n'.join(raw_texts).strip()
 
             extracted = ''
-            needs_ai = (not _looks_like_clean_text(combined_pypdf)) or page_count <= 15
+            needs_ai = (not _looks_like_clean_text(combined_pypdf)) or _looks_like_hindi_heavy(combined_pypdf) or page_count <= 15
             if gemini_multimodal_fn is not None and PdfWriter is not None and needs_ai:
                 try:
                     writer = PdfWriter()
@@ -103,44 +123,69 @@ def process_admin_document(
                     buf = io.BytesIO()
                     writer.write(buf)
                     extracted = _extract_batch_with_gemini(
-                        buf.getvalue(), 'application/pdf', title or safe_name, page_label, gemini_multimodal_fn
+                        buf.getvalue(), 'application/pdf', clean_title, page_label, gemini_multimodal_fn
                     )
                 except Exception as e:
                     print(f'[WARN] Gemini PDF batch extraction failed ({page_label}): {e}')
 
             final_text = (extracted or combined_pypdf).strip()
             if not final_text:
-                final_text = f'Uploaded PDF document: {title or safe_name} ({page_label}).'
+                final_text = f'Uploaded PDF document: {clean_title} ({page_label}). View PDF: {imagekit_url}'
 
             chunks.append({
                 'doc_id': doc_id,
                 'page_range': page_label,
-                'title': title or safe_name,
+                'title': clean_title,
                 'category': category or 'Notice Board',
                 'date': today_str,
                 'text': final_text,
-                'keywords': extract_keywords(f'{title} {category} {final_text}', max_terms=20),
+                'keywords': extract_keywords(f'{clean_title} {category} {final_text}', max_terms=20),
                 'imagekit_url': imagekit_url,
                 'created_at': now_iso,
             })
 
-    elif ext in ('.png', '.jpg', '.jpeg', '.webp'):
-        mime = 'image/png' if ext == '.png' else ('image/webp' if ext == '.webp' else 'image/jpeg')
+    elif is_docx and DocxDocument is not None:
+        docx_obj = DocxDocument(io.BytesIO(file_bytes))
+        lines = [p.text.strip() for p in docx_obj.paragraphs if p.text and p.text.strip()]
+        for tbl in docx_obj.tables:
+            for row in tbl.rows:
+                cells = [c.text.strip().replace('\n', ' ') for c in row.cells]
+                if any(cells):
+                    lines.append(' | '.join(cells))
+        text_data = '\n'.join(lines).strip()
+        chunk_size = 3500
+        parts = [text_data[i:i + chunk_size] for i in range(0, max(len(text_data), 1), chunk_size)][:12]
+        page_count = len(parts)
+        for idx, part in enumerate(parts, 1):
+            chunks.append({
+                'doc_id': doc_id,
+                'page_range': f'Section {idx}',
+                'title': clean_title,
+                'category': category or 'Notice Board',
+                'date': today_str,
+                'text': part,
+                'keywords': extract_keywords(f'{clean_title} {category} {part}', max_terms=20),
+                'imagekit_url': imagekit_url,
+                'created_at': now_iso,
+            })
+
+    elif is_image:
+        mime = 'image/png' if (ext == '.png' or header.startswith(b'\x89PNG')) else ('image/webp' if ext == '.webp' else 'image/jpeg')
         extracted = ''
         if gemini_multimodal_fn is not None:
             try:
-                extracted = _extract_batch_with_gemini(file_bytes, mime, title or safe_name, 'Image Notice', gemini_multimodal_fn)
+                extracted = _extract_batch_with_gemini(file_bytes, mime, clean_title, 'Image Notice', gemini_multimodal_fn)
             except Exception as e:
                 print(f'[WARN] Gemini image extraction failed: {e}')
-        final_text = extracted or f'Uploaded notice image: {title or safe_name}. View file: {imagekit_url}'
+        final_text = extracted or f'Uploaded notice image: {clean_title}. View file: {imagekit_url}'
         chunks.append({
             'doc_id': doc_id,
             'page_range': 'Page 1',
-            'title': title or safe_name,
+            'title': clean_title,
             'category': category or 'Notice Board',
             'date': today_str,
             'text': final_text,
-            'keywords': extract_keywords(f'{title} {category} {final_text}', max_terms=20),
+            'keywords': extract_keywords(f'{clean_title} {category} {final_text}', max_terms=20),
             'imagekit_url': imagekit_url,
             'created_at': now_iso,
         })
@@ -155,11 +200,11 @@ def process_admin_document(
             chunks.append({
                 'doc_id': doc_id,
                 'page_range': f'Section {idx}',
-                'title': title or safe_name,
+                'title': clean_title,
                 'category': category or 'Notice Board',
                 'date': today_str,
                 'text': part,
-                'keywords': extract_keywords(f'{title} {category} {part}', max_terms=20),
+                'keywords': extract_keywords(f'{clean_title} {category} {part}', max_terms=20),
                 'imagekit_url': imagekit_url,
                 'created_at': now_iso,
             })
@@ -167,7 +212,7 @@ def process_admin_document(
     summary_preview = chunks[0]['text'][:320] if chunks else ''
     doc_meta = {
         'doc_id': doc_id,
-        'title': title or safe_name,
+        'title': clean_title,
         'filename': safe_name,
         'category': category or 'Notice Board',
         'date': today_str,
