@@ -1,5 +1,7 @@
 /* ─── State ──────────────────────────────────────────────────────────────────── */
 const messagesEl  = document.getElementById('messages');
+const chatAreaEl  = document.querySelector('.chat-area');
+const inputBarEl  = document.getElementById('input-bar');
 const inputEl     = document.getElementById('msg-input');
 const sendBtn     = document.getElementById('send-btn');
 const stopBtn     = document.getElementById('stop-btn');
@@ -139,9 +141,11 @@ function renderWelcome() {
     <div class="welcome-hero">
       <div class="ai-brain-stage" id="ai-brain-stage" aria-hidden="true"></div>
       <h1 class="welcome-heading">Welcome to DBGI Assistant</h1>
-      <p class="welcome-sub">Explore notices, placements, exams, and campus life immediately. Click any topic below to start.</p>
+      <p class="welcome-sub">Explore notices, placements, exams, and campus life immediately.</p>
     </div>
+    <div class="home-input-slot" id="home-input-slot"></div>
     <div class="welcome-carousel-wrap">
+      <div class="welcome-section-head">Explore quick topics</div>
       <div class="welcome-grid" id="welcome-grid">
         ${suggestions.map(s => `
           <button class="welcome-card" data-query="${s.query}">
@@ -244,6 +248,11 @@ function renderWelcome() {
   }
 
   messagesEl.appendChild(block);
+  const homeSlot = block.querySelector('#home-input-slot');
+  if (homeSlot && inputBarEl) {
+    homeSlot.appendChild(inputBarEl);
+    if (chatAreaEl) chatAreaEl.classList.add('home-mode');
+  }
   const brainStage = block.querySelector('#ai-brain-stage');
   if (brainStage && typeof window.mountAIBrain === 'function') {
     if (activeBrain) activeBrain.destroy();
@@ -501,6 +510,10 @@ function removeWelcome() {
     activeBrain.destroy();
     activeBrain = null;
   }
+  if (inputBarEl && chatAreaEl && inputBarEl.parentElement !== chatAreaEl) {
+    chatAreaEl.appendChild(inputBarEl);
+  }
+  if (chatAreaEl) chatAreaEl.classList.remove('home-mode');
   const wb = document.getElementById('welcome-block');
   if (wb) wb.remove();
 }
