@@ -95,7 +95,7 @@ menuBtn.addEventListener('click', () => {
   sidebar.classList.toggle('open', sidebarOpen);
 });
 document.addEventListener('click', e => {
-  if (sidebarOpen && !sidebar.contains(e.target) && e.target !== menuBtn) {
+  if (sidebarOpen && !sidebar.contains(e.target) && !menuBtn.contains(e.target)) {
     sidebarOpen = false;
     sidebar.classList.remove('open');
   }
@@ -135,22 +135,41 @@ function renderWelcome() {
       <h1 class="welcome-heading">Welcome to DBGI Assistant</h1>
       <p class="welcome-sub">Explore notices, placements, exams, and campus life immediately. Click any topic below to start.</p>
     </div>
-    <div class="welcome-grid">
-      ${suggestions.map(s => `
-        <button class="welcome-card" data-query="${s.query}">
-          <div class="welcome-card-header">
-            <span class="welcome-card-icon">${s.icon}</span>
-            <span class="welcome-card-arrow">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                <line x1="5" y1="12" x2="19" y2="12"></line>
-                <polyline points="12 5 19 12 12 19"></polyline>
-              </svg>
-            </span>
-          </div>
-          <h3 class="welcome-card-title">${s.title}</h3>
-          <p class="welcome-card-desc">${s.desc}</p>
+    <div class="welcome-carousel-wrap">
+      <div class="welcome-grid" id="welcome-grid">
+        ${suggestions.map(s => `
+          <button class="welcome-card" data-query="${s.query}">
+            <div class="welcome-card-header">
+              <span class="welcome-card-icon">${s.icon}</span>
+              <span class="welcome-card-arrow">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="5" y1="12" x2="19" y2="12"></line>
+                  <polyline points="12 5 19 12 12 19"></polyline>
+                </svg>
+              </span>
+            </div>
+            <h3 class="welcome-card-title">${s.title}</h3>
+            <p class="welcome-card-desc">${s.desc}</p>
+          </button>
+        `).join('')}
+      </div>
+      <div class="carousel-controls" aria-label="Topics carousel navigation">
+        <button type="button" class="carousel-btn carousel-prev" aria-label="Previous topics" disabled>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="15 18 9 12 15 6"></polyline>
+          </svg>
         </button>
-      `).join('')}
+        <div class="carousel-dots" role="tablist" aria-label="Carousel pages">
+          <button type="button" class="carousel-dot active" data-page="0" aria-label="Page 1"></button>
+          <button type="button" class="carousel-dot" data-page="1" aria-label="Page 2"></button>
+          <button type="button" class="carousel-dot" data-page="2" aria-label="Page 3"></button>
+        </div>
+        <button type="button" class="carousel-btn carousel-next" aria-label="Next topics">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="9 18 15 12 9 6"></polyline>
+          </svg>
+        </button>
+      </div>
     </div>
     
     <div class="announcements-panel">
@@ -173,6 +192,50 @@ function renderWelcome() {
       sendMessage();
     });
   });
+
+  // Mobile welcome cards carousel controls (2 cards per page)
+  const gridEl  = block.querySelector('#welcome-grid');
+  const prevBtn = block.querySelector('.carousel-prev');
+  const nextBtn = block.querySelector('.carousel-next');
+  const dots    = block.querySelectorAll('.carousel-dot');
+
+  if (gridEl && prevBtn && nextBtn) {
+    const getStep = () => {
+      const gap = parseFloat(getComputedStyle(gridEl).columnGap || getComputedStyle(gridEl).gap) || 10;
+      return gridEl.clientWidth + gap;
+    };
+
+    const updateCarouselUI = () => {
+      const maxScroll = Math.max(0, gridEl.scrollWidth - gridEl.clientWidth);
+      const step = getStep();
+      const page = step > 0 ? Math.min(dots.length - 1, Math.round(gridEl.scrollLeft / step)) : 0;
+
+      dots.forEach((d, idx) => d.classList.toggle('active', idx === page));
+      prevBtn.disabled = gridEl.scrollLeft <= 4;
+      nextBtn.disabled = gridEl.scrollLeft >= maxScroll - 4;
+    };
+
+    prevBtn.addEventListener('click', () => {
+      gridEl.scrollBy({ left: -getStep(), behavior: 'smooth' });
+    });
+    nextBtn.addEventListener('click', () => {
+      gridEl.scrollBy({ left: getStep(), behavior: 'smooth' });
+    });
+    dots.forEach(dot => {
+      dot.addEventListener('click', () => {
+        const page = Number(dot.dataset.page || 0);
+        gridEl.scrollTo({ left: page * getStep(), behavior: 'smooth' });
+      });
+    });
+
+    let rafId = null;
+    gridEl.addEventListener('scroll', () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(updateCarouselUI);
+    }, { passive: true });
+    window.addEventListener('resize', updateCarouselUI, { passive: true });
+    updateCarouselUI();
+  }
 
   messagesEl.appendChild(block);
 
