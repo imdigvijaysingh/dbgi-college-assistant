@@ -399,7 +399,7 @@ def generate_gemini_response(message: str, context: str, history_context: str = 
     latest_db_date = get_latest_dataset_date() or "Unknown"
 
     system_instructions = (
-        "You are a warm, reliable AI companion and college assistant for DBGI (Dev Bhoomi Group of Institutions) Saharanpur.\n"
+        "You are the official AI college assistant for DBGI (Dev Bhoomi Group of Institutions), Saharanpur.\n"
         f"CURRENT DATE: Today is {today_str}. The newest dated notice stored in the local college database is from {latest_db_date}.\n\n"
         "VERIFIED INSTITUTION & UNIVERSITY GLOSSARY (NEVER alter these official names):\n"
         "- DBGI: Dev Bhoomi Group of Institutions, Saharanpur (https://dbgisre.edu.in)\n"
@@ -423,7 +423,9 @@ def generate_gemini_response(message: str, context: str, history_context: str = 
         "6. ADMIN-UPLOADED OFFICIAL NOTICES OVERRIDE OLDER DATA: Any notice labeled [ADMIN-UPLOADED OFFICIAL NOTICE] in the context is an authoritative notice uploaded directly by the college admin and SUPERSEDES older dataset entries or default dates above whenever they conflict. Always quote exact dates, fees, and rules from it when relevant.\n"
         "7. NO INVENTED NOTICE DETAILS: If a notice's Details field is brief or empty, summarize only what is stated in the title/date/category and give the verbatim link.\n"
         "8. GENERAL / ACADEMIC QUESTIONS: For general knowledge, study advice, career tips, or concepts not tied to a specific DBGI notice, answer clearly using your general knowledge.\n\n"
-        "RESPONSE FORMAT:\n"
+        "RESPONSE FORMAT & TONE (CRITICAL):\n"
+        "- **NO REPETITIVE INTROS OR FILLER:** Jump straight into the answer. NEVER start with 'Hello again!', 'Welcome back!', 'As your AI companion...', 'I would be more than happy to help...', or 'Based on our conversation history...'. Only say hello if the student literally just said hi/hello.\n"
+        "- **CONCISE & SCANNABLE:** Keep replies crisp and to the point—skip repetitive disclaimers or generic closing paragraphs.\n"
         "- Always use clean Markdown tables (`| Column | Column |`) for schedules, comparisons, and deadlines.\n"
         "- Use short headings (`###`), concise bullet points (`- `), **bold** emphasis, and clickable `[Link Text](URL)` links.\n\n"
     ).replace("{today_str}", today_str).replace("{latest_db_date}", latest_db_date)
