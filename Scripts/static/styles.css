@@ -742,11 +742,33 @@ html, body {
 }
 .welcome-section-head {
   width: 100%;
-  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   font-size: 13px;
   font-weight: 700;
   color: var(--c-text);
   margin-bottom: 2px;
+}
+.see-more-topics-btn {
+  background: transparent;
+  border: none;
+  color: var(--c-accent);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+  transition: background-color 0.2s, color 0.2s;
+}
+.see-more-topics-btn:hover {
+  background: color-mix(in srgb, var(--c-accent) 10%, transparent);
+}
+@media (min-width: 769px) {
+  .welcome-grid:not(.expanded) .welcome-card.extra-topic {
+    display: none;
+  }
 }
 
 /* Suggestion Grid Layout */

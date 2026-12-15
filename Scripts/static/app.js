@@ -145,10 +145,13 @@ function renderWelcome() {
     </div>
     <div class="home-input-slot" id="home-input-slot"></div>
     <div class="welcome-carousel-wrap">
-      <div class="welcome-section-head">Explore quick topics</div>
+      <div class="welcome-section-head">
+        <span>Explore quick topics</span>
+        <button type="button" class="see-more-topics-btn" id="see-more-topics-btn">See more &rsaquo;</button>
+      </div>
       <div class="welcome-grid" id="welcome-grid">
-        ${suggestions.map(s => `
-          <button class="welcome-card" data-query="${s.query}">
+        ${suggestions.map((s, idx) => `
+          <button class="welcome-card${idx >= 3 ? ' extra-topic' : ''}" data-query="${s.query}">
             <div class="welcome-card-header">
               <span class="welcome-card-icon">${s.icon}</span>
               <span class="welcome-card-arrow">
@@ -204,7 +207,14 @@ function renderWelcome() {
   });
 
   // Mobile welcome cards carousel controls (2 cards per page)
-  const gridEl  = block.querySelector('#welcome-grid');
+  const gridEl     = block.querySelector('#welcome-grid');
+  const seeMoreBtn = block.querySelector('#see-more-topics-btn');
+  if (seeMoreBtn && gridEl) {
+    seeMoreBtn.addEventListener('click', () => {
+      const expanded = gridEl.classList.toggle('expanded');
+      seeMoreBtn.innerHTML = expanded ? 'Show less &lsaquo;' : 'See more &rsaquo;';
+    });
+  }
   const prevBtn = block.querySelector('.carousel-prev');
   const nextBtn = block.querySelector('.carousel-next');
   const dots    = block.querySelectorAll('.carousel-dot');
