@@ -29,6 +29,9 @@ if (themeToggle) {
 let currentPreset = localStorage.getItem('theme-preset') || 'indigo';
 document.documentElement.setAttribute('data-preset', currentPreset);
 
+const PRESET_HUES = { indigo: 242, emerald: 162, sunset: 26 };
+let activeBrain = null;
+
 document.querySelectorAll('.theme-preset-btn').forEach(btn => {
   if (btn.dataset.preset === currentPreset) btn.classList.add('active');
   else btn.classList.remove('active');
@@ -39,6 +42,9 @@ document.querySelectorAll('.theme-preset-btn').forEach(btn => {
     currentPreset = btn.dataset.preset;
     document.documentElement.setAttribute('data-preset', currentPreset);
     localStorage.setItem('theme-preset', currentPreset);
+    if (activeBrain && PRESET_HUES[currentPreset] !== undefined) {
+      activeBrain.setHue(PRESET_HUES[currentPreset]);
+    }
   });
 });
 
@@ -131,7 +137,7 @@ function renderWelcome() {
   block.id = 'welcome-block';
   block.innerHTML = `
     <div class="welcome-hero">
-      <span class="welcome-emoji">🎓</span>
+      <div class="ai-brain-stage" id="ai-brain-stage" aria-hidden="true"></div>
       <h1 class="welcome-heading">Welcome to DBGI Assistant</h1>
       <p class="welcome-sub">Explore notices, placements, exams, and campus life immediately. Click any topic below to start.</p>
     </div>
@@ -238,6 +244,16 @@ function renderWelcome() {
   }
 
   messagesEl.appendChild(block);
+  const brainStage = block.querySelector('#ai-brain-stage');
+  if (brainStage && typeof window.mountAIBrain === 'function') {
+    if (activeBrain) activeBrain.destroy();
+    activeBrain = window.mountAIBrain(brainStage, {
+      thinking: true,
+      hue: PRESET_HUES[currentPreset] ?? 42,
+      density: 0.78,
+      interactive: true,
+    });
+  }
 
   // Asynchronously fetch latest announcements
   fetch('/api/notices/latest')
@@ -481,6 +497,10 @@ if (scrollBtn) {
 
 /* ─── Message Rendering ────────────────────────────────────────────────────── */
 function removeWelcome() {
+  if (activeBrain) {
+    activeBrain.destroy();
+    activeBrain = null;
+  }
   const wb = document.getElementById('welcome-block');
   if (wb) wb.remove();
 }
