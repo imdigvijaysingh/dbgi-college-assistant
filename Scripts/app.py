@@ -1318,6 +1318,45 @@ def api_admin_upload():
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 
+@app.route('/api/transcribe', methods=['POST'])
+def api_transcribe():
+    """Fallback audio transcription via Gemini multimodal when browser Web Speech API is unavailable."""
+    api_key = get_gemini_api_key()
+    if not api_key:
+        return jsonify({'ok': False, 'error': 'Gemini API key is required for audio transcription fallback.'}), 503
+
+    audio_file = request.files.get('audio')
+    if not audio_file:
+        return jsonify({'ok': False, 'error': 'No audio recording received.'}), 400
+
+    audio_bytes = audio_file.read()
+    if not audio_bytes:
+        return jsonify({'ok': False, 'error': 'Audio recording is empty.'}), 400
+    if len(audio_bytes) > 4 * 1024 * 1024:
+        return jsonify({'ok': False, 'error': 'Audio clip is too large (max 4 MB).'}), 400
+
+    import base64
+    mime = (audio_file.mimetype or 'audio/webm').split(';')[0].strip()
+    if not mime.startswith('audio/'):
+        mime = 'audio/webm'
+    b64 = base64.b64encode(audio_bytes).decode('ascii')
+
+    try:
+        transcript = call_gemini_parts(
+            [
+                {'inlineData': {'mimeType': mime, 'data': b64}},
+                {'text': 'Transcribe this student voice query accurately into plain text (English/Hinglish/Hindi college terms as spoken). Return ONLY the transcribed text.'},
+            ],
+            api_key,
+            temperature=0.1,
+            allow_search=False,
+        )
+        return jsonify({'ok': True, 'text': (transcript or '').strip()})
+    except Exception as e:
+        print(f'[ERROR] Audio transcription failed: {e}')
+        return jsonify({'ok': False, 'error': 'Could not transcribe audio. Please try again.'}), 500
+
+
 @app.route('/api/notices/latest', methods=['GET'])
 def get_latest_notices():
     # Sort merged notices (admin-uploaded + base) in descending chronological order

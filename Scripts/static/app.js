@@ -783,13 +783,154 @@ async function sendMessage() {
   }
 }
 
+/* ─── Voice Input (Web Speech API + MediaRecorder Gemini Fallback) ──────────── */
+const micBtn = document.getElementById('mic-btn');
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognition = null;
+let isListening = false;
+let micBaseText = '';
+let mediaRecorder = null;
+let audioChunks = [];
+let activeMediaStream = null;
+
+function setMicState(active, hintText = '') {
+  isListening = active;
+  if (!micBtn) return;
+  micBtn.classList.toggle('listening', active);
+  micBtn.title = active ? 'Stop listening (click Send when ready)' : 'Speak your query';
+  if (hintText) {
+    inputEl.placeholder = hintText;
+  } else if (!active) {
+    inputEl.placeholder = 'Ask about placements, exams, notices, admissions...';
+  }
+}
+
+function stopVoiceInput() {
+  if (recognition && isListening) {
+    try { recognition.stop(); } catch {}
+  }
+  if (mediaRecorder && mediaRecorder.state === 'recording') {
+    try { mediaRecorder.stop(); } catch {}
+  }
+  setMicState(false);
+}
+
+if (micBtn) {
+  micBtn.addEventListener('click', async () => {
+    if (isBusy) return;
+
+    if (isListening) {
+      stopVoiceInput();
+      inputEl.focus();
+      return;
+    }
+
+    // 1. Primary zero-cost live transcription via Browser Web Speech API
+    if (SpeechRec) {
+      try {
+        recognition = new SpeechRec();
+        recognition.lang = 'en-IN';
+        recognition.interimResults = true;
+        recognition.continuous = true;
+        micBaseText = inputEl.value.trim();
+
+        recognition.onstart = () => {
+          setMicState(true, 'Listening... speak now, then click Send');
+        };
+
+        recognition.onresult = event => {
+          let spoken = '';
+          for (let i = 0; i < event.results.length; i++) {
+            spoken += event.results[i][0].transcript;
+          }
+          spoken = spoken.trim();
+          inputEl.value = micBaseText ? `${micBaseText} ${spoken}`.trim() : spoken;
+          autoResize();
+        };
+
+        recognition.onerror = event => {
+          setMicState(false);
+          if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+            appendMessage('bot', '🎙️ Microphone permission was blocked. Please allow microphone access (works on `http://localhost:5000` or `https://`).');
+          }
+        };
+
+        recognition.onend = () => {
+          setMicState(false);
+          inputEl.focus();
+        };
+
+        recognition.start();
+        return;
+      } catch (err) {
+        console.warn('Web Speech API fallback:', err);
+      }
+    }
+
+    // 2. Fallback for browsers without Web Speech API: MediaRecorder -> /api/transcribe
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      appendMessage('bot', '🎙️ Voice input requires microphone access on `http://localhost:5000` or `https://`.');
+      return;
+    }
+
+    try {
+      activeMediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioChunks = [];
+      mediaRecorder = new MediaRecorder(activeMediaStream);
+      mediaRecorder.ondataavailable = e => {
+        if (e.data && e.data.size > 0) audioChunks.push(e.data);
+      };
+      mediaRecorder.onstop = async () => {
+        if (activeMediaStream) {
+          activeMediaStream.getTracks().forEach(t => t.stop());
+          activeMediaStream = null;
+        }
+        const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+        if (!blob.size) return;
+
+        micBtn.disabled = true;
+        inputEl.placeholder = 'Transcribing audio...';
+        try {
+          const fd = new FormData();
+          fd.append('audio', blob, 'voice_query.webm');
+          const res = await fetch('/api/transcribe', { method: 'POST', body: fd });
+          const data = await res.json();
+          if (res.ok && data.ok && data.text) {
+            const existing = inputEl.value.trim();
+            inputEl.value = existing ? `${existing} ${data.text}` : data.text;
+            autoResize();
+          } else {
+            appendMessage('bot', `🎙️ ${data.error || 'Could not transcribe audio.'}`);
+          }
+        } catch (err) {
+          appendMessage('bot', `🎙️ Audio transcription failed: ${err.message}`);
+        } finally {
+          micBtn.disabled = false;
+          setMicState(false);
+          inputEl.focus();
+        }
+      };
+
+      mediaRecorder.start();
+      setMicState(true, 'Recording... click Mic again to transcribe, then Send');
+    } catch {
+      setMicState(false);
+      appendMessage('bot', '🎙️ Microphone access denied or unavailable. Please allow mic permission on localhost/HTTPS.');
+    }
+  });
+}
+
 /* ─── Input handlers ───────────────────────────────────────────────────────── */
-sendBtn.addEventListener('click', sendMessage);
+sendBtn.addEventListener('click', () => {
+  if (isListening) stopVoiceInput();
+  sendMessage();
+});
 if (stopBtn) stopBtn.addEventListener('click', stopCurrentRequest);
 
 inputEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
+    if (isListening) stopVoiceInput();
     sendMessage();
   }
 });

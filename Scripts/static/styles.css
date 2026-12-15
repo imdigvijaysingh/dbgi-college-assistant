@@ -824,7 +824,7 @@ html, body {
 
 .input-actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
 
-.send-btn, .stop-btn {
+.send-btn, .stop-btn, .mic-btn {
   width: 36px; height: 36px;
   border-radius: 50%;
   border: none;
@@ -834,6 +834,28 @@ html, body {
   justify-content: center;
   transition: all 0.2s ease;
   flex-shrink: 0;
+}
+.mic-btn {
+  background: rgba(99, 102, 241, 0.09);
+  color: var(--c-accent);
+}
+.mic-btn:hover {
+  background: rgba(99, 102, 241, 0.16);
+  transform: scale(1.05);
+}
+.mic-btn.listening {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--c-red);
+  box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.18);
+  animation: micPulse 1.2s ease-in-out infinite;
+}
+.mic-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+@keyframes micPulse {
+  0%, 100% { box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.22); }
+  50% { box-shadow: 0 0 0 7px rgba(239, 68, 68, 0.08); }
 }
 .stop-btn {
   background: rgba(239, 68, 68, 0.08);
