@@ -216,17 +216,7 @@
       ctx.globalCompositeOperation = isLight ? 'source-over' : 'lighter';
 
       const breathe = 1 + Math.sin(time * 2.2) * 0.04 * th;
-      if (isLight) {
-        // Luminous cyan-ice ambient shine radiating outward onto surrounding white area
-        const shine = ctx.createRadialGradient(cx, cy, R * 0.06, cx, cy, R * 1.48 * breathe);
-        shine.addColorStop(0, `hsla(190, 100%, 88%, ${0.55 + 0.2 * th})`);
-        shine.addColorStop(0.32, `hsla(194, 100%, 62%, ${0.24 + 0.12 * th})`);
-        shine.addColorStop(0.68, `hsla(198, 95%, 65%, ${0.09 + 0.05 * th})`);
-        shine.addColorStop(1, 'hsla(200, 90%, 70%, 0)');
-        ctx.globalAlpha = 1;
-        ctx.fillStyle = shine;
-        ctx.fillRect(0, 0, w, h);
-      } else {
+      if (!isLight) {
         const halo = ctx.createRadialGradient(cx, cy, R * 0.1, cx, cy, R * 1.45 * breathe);
         halo.addColorStop(0, `hsla(${activeHue},100%,55%,${0.12 + 0.16 * th})`);
         halo.addColorStop(0.6, `hsla(${activeHue},100%,45%,${0.04 + 0.05 * th})`);
@@ -236,8 +226,8 @@
         ctx.fillRect(0, 0, w, h);
       }
 
-      ctx.lineWidth = isLight ? 0.8 : 0.6;
-      ctx.strokeStyle = isLight ? `hsla(${activeHue},96%,44%,${0.28 + 0.16 * th})` : `hsla(${activeHue},100%,60%,${0.1 + 0.1 * th})`;
+      ctx.lineWidth = isLight ? 1.15 : 0.6;
+      ctx.strokeStyle = isLight ? `hsla(${activeHue},98%,38%,${0.45 + 0.22 * th})` : `hsla(${activeHue},100%,60%,${0.1 + 0.1 * th})`;
       ctx.globalAlpha = 1;
       ctx.beginPath();
       for (const l of scene.links) {
@@ -251,11 +241,11 @@
       }
       ctx.stroke();
 
-      ctx.lineWidth = isLight ? 1.1 : 1;
+      ctx.lineWidth = isLight ? 1.45 : 1;
       for (const sp of scene.spokes) {
         const flick = 0.45 + 0.55 * Math.sin(time * (1.5 + th * 2) + sp.phase);
         ctx.strokeStyle = isLight
-          ? `hsla(${activeHue},100%,50%,${(0.28 + 0.28 * th) * Math.max(0.22, flick)})`
+          ? `hsla(${activeHue},100%,40%,${(0.5 + 0.3 * th) * Math.max(0.35, flick)})`
           : `hsla(${activeHue},100%,62%,${(0.12 + 0.2 * th) * Math.max(0.15, flick)})`;
         ctx.beginPath();
         sp.pts.forEach((p, i) => {
@@ -279,8 +269,8 @@
         const ctz = Math.cos(ring.tz), stz = Math.sin(ring.tz);
         const ctx2 = Math.cos(ring.tx), stx = Math.sin(ring.tx);
         const spin = time * ring.speed * (0.6 + th);
-        ctx.strokeStyle = isLight ? `hsla(${activeHue},95%,46%,${0.26 + 0.16 * th})` : `hsla(${activeHue},100%,60%,${0.1 + 0.1 * th})`;
-        ctx.lineWidth = 0.8;
+        ctx.strokeStyle = isLight ? `hsla(${activeHue},98%,38%,${0.45 + 0.24 * th})` : `hsla(${activeHue},100%,60%,${0.1 + 0.1 * th})`;
+        ctx.lineWidth = isLight ? 1.25 : 0.8;
         ctx.beginPath();
         let pen = false;
         for (const pt of ring.pts) {
@@ -338,9 +328,9 @@
       for (let k = 0; k < 3; k++) {
         const rr = R * (0.15 + k * 0.075) * pulse;
         ctx.strokeStyle = isLight
-          ? `hsla(${activeHue},98%,${56 - k * 4}%,${0.62 + 0.28 * th})`
+          ? `hsla(${activeHue},100%,${42 - k * 4}%,${0.75 + 0.2 * th})`
           : `hsla(${activeHue},100%,${70 - k * 6}%,${0.4 + 0.3 * th})`;
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = isLight ? 1.5 : 1.2;
         ctx.setLineDash([5 + k * 9, 4 + k * 7]);
         ctx.lineDashOffset = -time * (24 + k * 16) * (k % 2 ? 1 : -1);
         ctx.beginPath();
