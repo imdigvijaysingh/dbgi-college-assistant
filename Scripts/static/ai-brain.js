@@ -133,7 +133,7 @@
     const ctx = canvas.getContext('2d');
     const scene = buildScene(density);
     let lastLight = document.documentElement.getAttribute('data-theme') !== 'dark';
-    let sprite = makeSprite(lastLight ? 194 : hue, lastLight);
+    let sprite = makeSprite(lastLight ? 194 : 42, lastLight);
     const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const speedScale = reduced ? 0.25 : 1;
 
@@ -203,7 +203,7 @@
       const cxw = Math.cos(ax), sxw = Math.sin(ax);
 
       const isLight = document.documentElement.getAttribute('data-theme') !== 'dark';
-      const activeHue = isLight ? 194 : hue;
+      const activeHue = isLight ? 194 : 42;
       if (isLight !== lastLight) {
         lastLight = isLight;
         sprite = makeSprite(activeHue, isLight);
@@ -347,7 +347,7 @@
     return {
       setHue(nextHue) {
         hue = nextHue;
-        sprite = makeSprite(lastLight ? 194 : hue, lastLight);
+        sprite = makeSprite(lastLight ? 194 : 42, lastLight);
       },
       setThinking(val) {
         thinking = !!val;

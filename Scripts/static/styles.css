@@ -692,7 +692,7 @@ html, body {
   background: transparent;
 }
 [data-theme="dark"] .ai-brain-stage {
-  filter: drop-shadow(0 0 22px color-mix(in srgb, var(--c-accent) 40%, transparent));
+  filter: drop-shadow(0 0 22px rgba(251, 191, 36, 0.35));
 }
 @media (max-width: 480px) {
   .ai-brain-stage {
