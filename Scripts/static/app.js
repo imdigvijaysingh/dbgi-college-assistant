@@ -140,7 +140,7 @@ function renderWelcome() {
   block.innerHTML = `
     <div class="welcome-hero">
       <div class="ai-brain-stage" id="ai-brain-stage" aria-hidden="true"></div>
-      <h1 class="welcome-heading">Welcome to DBGI Assistant</h1>
+      <h1 class="welcome-heading">Hey, how can I help you?</h1>
       <p class="welcome-sub">Explore notices, placements, exams, and campus life immediately.</p>
     </div>
     <div class="home-input-slot" id="home-input-slot"></div>
