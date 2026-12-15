@@ -858,13 +858,20 @@ html, body {
   50% { box-shadow: 0 0 0 7px rgba(239, 68, 68, 0.08); }
 }
 .stop-btn {
-  background: rgba(239, 68, 68, 0.08);
+  display: none;
+  background: rgba(239, 68, 68, 0.12);
   color: var(--c-red);
 }
-.stop-btn:hover { background: rgba(239, 68, 68, 0.14); }
+.stop-btn.active {
+  display: flex;
+}
+.stop-btn:hover { background: rgba(239, 68, 68, 0.2); transform: scale(1.05); }
 .stop-btn:disabled {
   opacity: 0.35;
   cursor: not-allowed;
+}
+.send-btn.is-hidden {
+  display: none;
 }
 
 .send-btn {

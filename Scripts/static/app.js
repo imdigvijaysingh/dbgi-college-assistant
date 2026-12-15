@@ -714,12 +714,24 @@ function streamBotMessage(fullText) {
   });
 }
 
+function setRespondingState(active) {
+  isBusy = active;
+  if (sendBtn) {
+    sendBtn.disabled = active;
+    sendBtn.classList.toggle('is-hidden', active);
+  }
+  if (stopBtn) {
+    stopBtn.disabled = !active;
+    stopBtn.classList.toggle('active', active);
+  }
+}
+
 function stopCurrentRequest() {
   if (currentAbortController) {
     currentAbortController.abort();
     currentAbortController = null;
   }
-  isBusy = false;
+  setRespondingState(false);
   if (typeof window._cancelActiveStream === 'function') {
     const fn = window._cancelActiveStream;
     window._cancelActiveStream = null;
@@ -728,8 +740,6 @@ function stopCurrentRequest() {
     removeLoading();
     appendMessage('bot', '⏹️ Request stopped.');
   }
-  sendBtn.disabled = false;
-  if (stopBtn) stopBtn.disabled = true;
 }
 
 async function sendMessage() {
@@ -740,9 +750,7 @@ async function sendMessage() {
   autoResize();
 
   appendMessage('user', text);
-  isBusy = true;
-  sendBtn.disabled = true;
-  if (stopBtn) stopBtn.disabled = false;
+  setRespondingState(true);
 
   currentAbortController = new AbortController();
   const signal = currentAbortController.signal;
@@ -776,9 +784,7 @@ async function sendMessage() {
   } finally {
     currentAbortController = null;
     window._cancelActiveStream = null;
-    isBusy = false;
-    sendBtn.disabled = false;
-    if (stopBtn) stopBtn.disabled = true;
+    setRespondingState(false);
     inputEl.focus();
   }
 }
