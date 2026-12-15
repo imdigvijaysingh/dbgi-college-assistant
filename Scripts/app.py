@@ -13,6 +13,7 @@ import json
 import threading
 import re
 import random
+import difflib
 from datetime import datetime
 
 # Ensure parent directory is importable even when executed via `cd Scripts && python app.py`
@@ -388,7 +389,7 @@ def call_gemini(prompt: str, api_key: str) -> str:
     return call_gemini_parts([{'text': prompt}], api_key, temperature=0.5, allow_search=True)
 
 
-def generate_gemini_response(message: str, context: str, history_context: str = '') -> str:
+def generate_gemini_response(message: str, context: str, history_context: str = '', analysis_summary: str = '') -> str:
     """Generate a response using Gemini with college context, companion history, and temporal/URL grounding."""
     api_key = get_gemini_api_key()
     if not api_key:
@@ -438,6 +439,12 @@ def generate_gemini_response(message: str, context: str, history_context: str = 
         prompt_sections.append(
             "COLLEGE DATA CONTEXT (use exact dates and verbatim URLs when relevant — ignore if completely unrelated):\n"
             + context
+            + "\n"
+        )
+    if analysis_summary:
+        prompt_sections.append(
+            "FULL STATEMENT KEYWORD ANALYSIS (automatically extracted from the student's complete query — honor all parsed course/year/semester & intent clues):\n"
+            + analysis_summary
             + "\n"
         )
     prompt_sections.append("Student's message: " + message + "\n\nYour response:")
@@ -557,18 +564,20 @@ def _notice_to_dict(n: dict) -> dict:
 
 
 def _rerank_by_recency(query: str, candidates: list, top_k: int) -> list:
-    """Blend semantic/keyword rank, key term alignment, and notice recency."""
+    """Blend semantic/keyword rank, key term alignment, and notice recency (respecting 'previous/past' queries)."""
     q_lower = query.lower()
-    recency_bias = 1.8 if any(w in q_lower for w in (
+    is_previous_ask = any(w in q_lower for w in ('previous', 'past', 'old', 'archive', 'last year', '2024', '2025'))
+    recency_bias = 0.25 if is_previous_ask else (1.8 if any(w in q_lower for w in (
         'latest', 'recent', 'new', 'upcoming', 'next', 'current', 'today',
         'schedule', 'exam', 'result', 'admit', 'practical', 'viva', 'form',
         'material', 'quantum', 'pyq', 'notes', 'syllabus', 'btech', 'bpharm',
         'pharma', 'bca', 'bpes', '2026', '2027'
-    )) else 0.7
+    )) else 0.7)
 
     key_terms = [t for t in (
-        'aktu', 'msu', 'bteup', '2027', 'practical', 'quantum', 'material',
-        'pyq', 'notes', 'syllabus', 'bca', 'btech', 'bpharm', 'pharma', 'form', 'odd'
+        'aktu', 'msu', 'bteup', '2027', '2026', '2025', '2024', 'practical', 'quantum', 'material',
+        'pyq', 'notes', 'syllabus', 'bca', 'btech', 'b.tech', 'bpharm', 'pharma', 'form', 'odd', 'even',
+        'datesheet', 'date sheet', 'schedule', 'examination', '7th', '8th', '4th'
     ) if t in q_lower]
 
     total = len(candidates)
@@ -586,8 +595,12 @@ def _rerank_by_recency(query: str, candidates: list, top_k: int) -> list:
         term_bonus = 0.25 * term_hits
         if item.get('source', '').startswith('uploaded:'):
             term_bonus += 0.65
-        # Keep current Odd Sem AKTU status ahead of 2027 Even Sem unless user specifically asks for 2027/even
-        if 'aktu' in q_lower and '2027' not in q_lower and 'even' not in q_lower and 'odd semester' in haystack:
+        if is_previous_ask and dt != datetime.min and dt < datetime(2026, 7, 1) and any(
+            w in haystack for w in ('schedule', 'datesheet', 'date sheet', 'examination', 'sessional', 'internal')
+        ):
+            term_bonus += 0.55
+        # Keep current Odd Sem AKTU status ahead of 2027 Even Sem unless user specifically asks for 2027/even/previous
+        if not is_previous_ask and 'aktu' in q_lower and '2027' not in q_lower and 'even' not in q_lower and 'odd semester' in haystack:
             term_bonus += 0.3
         rescored.append((base_score + recency_bias * year_norm + term_bonus, item))
 
@@ -709,6 +722,212 @@ def build_context(notices_data: list) -> str:
 
 # ─── Main Chat Logic ───────────────────────────────────────────────────────────
 
+# ─── Statement Keyword & Intent Analyzer ──────────────────────────────────────
+
+_COURSE_SYNONYMS = {
+    'btech': ('B.Tech', ['btech', 'b.tech', 'engineering', 'aktu']),
+    'betch': ('B.Tech', ['btech', 'b.tech', 'engineering', 'aktu']),
+    'btec': ('B.Tech', ['btech', 'b.tech', 'engineering', 'aktu']),
+    'bteck': ('B.Tech', ['btech', 'b.tech', 'engineering', 'aktu']),
+    'btehc': ('B.Tech', ['btech', 'b.tech', 'engineering', 'aktu']),
+    'btch': ('B.Tech', ['btech', 'b.tech', 'engineering', 'aktu']),
+    'btek': ('B.Tech', ['btech', 'b.tech', 'engineering', 'aktu']),
+    'b tech': ('B.Tech', ['btech', 'b.tech', 'engineering', 'aktu']),
+    'mtech': ('M.Tech', ['mtech', 'm.tech', 'aktu']),
+    'm tech': ('M.Tech', ['mtech', 'm.tech', 'aktu']),
+    'engineering': ('B.Tech', ['btech', 'b.tech', 'engineering']),
+    'bpharma': ('B.Pharm', ['bpharma', 'b.pharm', 'bpharm', 'pharmacy', 'aktu']),
+    'bpharm': ('B.Pharm', ['bpharma', 'b.pharm', 'bpharm', 'pharmacy', 'aktu']),
+    'bphrm': ('B.Pharm', ['bpharma', 'b.pharm', 'bpharm', 'pharmacy']),
+    'bpham': ('B.Pharm', ['bpharma', 'b.pharm', 'bpharm', 'pharmacy']),
+    'b pharma': ('B.Pharm', ['bpharma', 'b.pharm', 'bpharm', 'pharmacy']),
+    'b pharm': ('B.Pharm', ['bpharma', 'b.pharm', 'bpharm', 'pharmacy']),
+    'mpharm': ('M.Pharm', ['mpharm', 'pharmacy']),
+    'dpharm': ('D.Pharm', ['dpharm', 'pharmacy', 'bteup']),
+    'pharmacy': ('Pharmacy', ['pharmacy', 'pharma', 'bpharm']),
+    'pharma': ('Pharmacy', ['pharmacy', 'pharma', 'bpharm']),
+    'bca': ('BCA', ['bca', 'msu']),
+    'b ca': ('BCA', ['bca', 'msu']),
+    'mca': ('MCA', ['mca', 'aktu']),
+    'bba': ('BBA', ['bba', 'msu']),
+    'mba': ('MBA', ['mba', 'aktu']),
+    'bpes': ('B.P.E.S.', ['bpes', 'b.p.e.s', 'msu']),
+    'bpess': ('B.P.E.S.', ['bpes', 'b.p.e.s', 'msu']),
+    'physical education': ('B.P.E.S.', ['bpes', 'b.p.e.s', 'msu']),
+    'diploma': ('Diploma', ['diploma', 'polytechnic', 'bteup']),
+    'diplma': ('Diploma', ['diploma', 'polytechnic', 'bteup']),
+    'polytechnic': ('Polytechnic', ['diploma', 'polytechnic', 'bteup']),
+    'polytecnic': ('Polytechnic', ['diploma', 'polytechnic', 'bteup']),
+    'bteup': ('Diploma/BTEUP', ['bteup', 'diploma', 'polytechnic']),
+    'ba': ('B.A.', ['ba', 'b.a', 'msu']),
+    'b a': ('B.A.', ['ba', 'b.a', 'msu']),
+    'bsc': ('B.Sc.', ['bsc', 'b.sc', 'msu']),
+    'b sc': ('B.Sc.', ['bsc', 'b.sc', 'msu']),
+    'bcom': ('B.Com.', ['bcom', 'b.com', 'msu']),
+    'b com': ('B.Com.', ['bcom', 'b.com', 'msu']),
+    'llb': ('LL.B.', ['llb', 'll.b', 'msu']),
+    'ballb': ('B.A. LL.B.', ['ballb', 'llb', 'msu']),
+    'cse': ('B.Tech CSE', ['cse', 'btech', 'b.tech', 'computer science']),
+    'computer science': ('CSE', ['cse', 'computer science', 'btech']),
+    'mechanical': ('Mechanical', ['mechanical', 'btech', 'diploma']),
+    'machanical': ('Mechanical', ['mechanical', 'btech', 'diploma']),
+    'civil': ('Civil', ['civil', 'btech', 'diploma']),
+    'ece': ('ECE', ['ece', 'electronics', 'btech']),
+    'eee': ('EEE', ['eee', 'electrical', 'btech']),
+    'electronics': ('ECE', ['electronics', 'ece', 'btech']),
+    'electrical': ('Electrical', ['electrical', 'eee', 'btech']),
+    'aiml': ('B.Tech AI/ML', ['aiml', 'btech', 'cse']),
+    'biotech': ('Biotech', ['biotech', 'btech', 'bsc']),
+    'biotechnology': ('Biotechnology', ['biotech', 'btech', 'bsc']),
+    'agriculture': ('Agriculture', ['agriculture', 'ag', 'bsc']),
+    'ag': ('Agriculture', ['agriculture', 'ag', 'bsc']),
+}
+
+_FUZZY_COURSE_KEYS = [k for k in _COURSE_SYNONYMS if ' ' not in k and len(k) >= 4]
+
+_NON_COURSE_WORDS = {
+    'batch', 'teach', 'reach', 'beach', 'sheet', 'sheets', 'check', 'which', 'their', 'there',
+    'where', 'these', 'those', 'dates', 'dated', 'exams', 'exam', 'about', 'table', 'paper',
+    'first', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'final', 'years',
+    'previous', 'result', 'results', 'schedule', 'datesheet', 'timetable', 'notice', 'latest',
+    'please', 'telling', 'asking', 'college', 'branch', 'course', 'semester', 'annual',
+}
+
+_ORDINAL_SEM_ALIASES = {
+    '1st': '1st', 'ist': '1st', 'first': '1st', '1th': '1st',
+    '2nd': '2nd', 'iind': '2nd', 'second': '2nd', '2th': '2nd',
+    '3rd': '3rd', 'iiird': '3rd', 'third': '3rd', '3th': '3rd',
+    '4th': '4th', '4rth': '4th', 'ivth': '4th', 'fourth': '4th', 'forth': '4th',
+    '5th': '5th', '5rth': '5th', 'fifth': '5th',
+    '6th': '6th', 'sixth': '6th',
+    '7th': '7th', 'seventh': '7th',
+    '8th': '8th', 'eighth': '8th',
+}
+
+
+def analyze_statement_keywords(text: str) -> dict:
+    """Break a complete statement into tokens, bigrams, corrected typos, course/year/sem, and intent keywords."""
+    raw = (text or '').strip()
+    q = raw.lower()
+    raw_words = re.findall(r'[a-z0-9.\u0900-\u097F]+', q)
+    tokens = []
+    for w in raw_words:
+        collapsed = w.replace('.', '')
+        if collapsed and collapsed not in tokens:
+            tokens.append(collapsed)
+        for sub in re.split(r'\.', w):
+            if sub and sub not in tokens:
+                tokens.append(sub)
+
+    ordered_words = [w.replace('.', '') for w in re.findall(r'[a-z0-9.\u0900-\u097F]+', q) if w.replace('.', '')]
+    bigrams = [f"{ordered_words[i]} {ordered_words[i + 1]}" for i in range(len(ordered_words) - 1)]
+
+    courses = []
+    expansions = []
+
+    def _add_course(alias_key: str):
+        label, exp = _COURSE_SYNONYMS[alias_key]
+        if label not in courses:
+            courses.append(label)
+        for t in exp:
+            if t not in expansions:
+                expansions.append(t)
+
+    # 1. Exact token & bigram course matching (preserving multi-word aliases like 'b tech', 'computer science')
+    for candidate in bigrams + ordered_words + tokens:
+        if candidate in _COURSE_SYNONYMS:
+            _add_course(candidate)
+
+    # Explicit check for uppercase IT branch or "it branch/dept" without colliding with pronoun "it"
+    if re.search(r'\bIT\b', raw) or re.search(r'\b(branch|dept|department|btech|b\.tech)\s+it\b|\bit\s+(branch|dept|department|sem|year)\b', q):
+        if 'IT' not in courses:
+            courses.append('IT')
+        for t in ('it', 'btech'):
+            if t not in expansions:
+                expansions.append(t)
+
+    # 2. Fuzzy typo recovery for misspellings (e.g., betch -> btech, polytecnic -> polytechnic, diplma -> diploma)
+    if not courses:
+        for tok in ordered_words:
+            if len(tok) >= 4 and tok not in _NON_COURSE_WORDS and not tok.isdigit():
+                close = difflib.get_close_matches(tok, _FUZZY_COURSE_KEYS, n=1, cutoff=0.80)
+                if close:
+                    _add_course(close[0])
+
+    # 3. Semester / year extraction across the complete statement
+    sems = []
+    for m in re.finditer(r'\b(1st|2nd|3rd|4th|5th|6th|7th|8th|first|second|third|fourth|forth|fifth|sixth|seventh|eighth|final|odd|even|1th|2th|3th|4rth|ist|iind|iiird)\s*(?:sem|semester|semster|semister|year|yr|yrs)?\b', q):
+        tok = m.group(1)
+        norm = _ORDINAL_SEM_ALIASES.get(tok, tok)
+        full_phrase = m.group(0).strip()
+        has_unit = any(u in full_phrase for u in ('sem', 'year', 'yr'))
+        is_numeric_ord = tok in ('1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th', '1th', '2th', '3th', '4rth', 'ist', 'iind', 'iiird')
+        if is_numeric_ord or tok in ('odd', 'even') or (norm in ('1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th', 'final') and has_unit):
+            label = full_phrase
+            if label not in sems:
+                sems.append(label)
+
+    for m in re.finditer(r'\b(?:sem|semester|semster|semister)\s*[-:]?\s*([1-8]|i{1,3}|iv|v|vi{0,3})\b|\b([1-8])\s*(?:sem|semester|semster|semister)\b', q):
+        val = (m.group(1) or m.group(2) or '').strip()
+        if val:
+            label = f'{val} sem'
+            if label not in sems:
+                sems.append(label)
+
+    for m in re.finditer(r'\b(?:year|yr)\s*[-:]?\s*([1-4])\b|\b([1-4])\s*(?:year|yr|yrs)\b', q):
+        val = (m.group(1) or m.group(2) or '').strip()
+        if val:
+            label = f'{val} year'
+            if label not in sems:
+                sems.append(label)
+
+    # Expand '4th year' -> '7th sem 8th sem final year', etc. for better notice retrieval
+    year_to_sems = {
+        '1st': ['1st sem', '2nd sem', '1st year'],
+        '2nd': ['3rd sem', '4th sem', '2nd year'],
+        '3rd': ['5th sem', '6th sem', '3rd year'],
+        '4th': ['7th sem', '8th sem', '4th year', 'final year'],
+    }
+    for s in sems:
+        if 'year' in s or 'yr' in s:
+            for ord_k, extra_s in year_to_sems.items():
+                if ord_k in s or ord_k[0] in s:
+                    for xs in extra_s:
+                        if xs not in expansions:
+                            expansions.append(xs)
+
+    # 4. Intent & topic keyword normalization (previous/datesheet/schedule/practical/result)
+    intents = []
+    if any(w in q for w in ('previous', 'past', 'old', 'archive', 'archived', 'earlier', 'last year', '2024', '2025')):
+        intents.append('previous_archived')
+        for t in ('previous', '2025', '2026', 'schedule', 'examination'):
+            if t not in expansions:
+                expansions.append(t)
+    if any(w in q for w in ('datesheet', 'date sheet', 'date sheets', 'datesheets', 'timetable', 'time table', 'schedule')):
+        intents.append('datesheet_schedule')
+        for t in ('date sheet', 'datesheet', 'schedule', 'examination', 'time table'):
+            if t not in expansions:
+                expansions.append(t)
+    if any(w in q for w in ('result', 'results', 'marks', 'marksheet')):
+        intents.append('results')
+    if any(w in q for w in ('practical', 'viva', 'lab')):
+        intents.append('practicals')
+    if any(w in q for w in ('exam form', 'form extension', 'fee', 'fees')):
+        intents.append('exam_form')
+
+    expanded_query = f"{raw} {' '.join(expansions)}".strip() if expansions else raw
+    return {
+        'tokens': ordered_words,
+        'courses': courses,
+        'sems': sems,
+        'has_course': bool(courses),
+        'has_sem': bool(sems),
+        'intents': intents,
+        'expansions': expansions,
+        'expanded_query': expanded_query,
+    }
+
+
 def _is_exam_or_result_date_query(text: str) -> bool:
     q = text.lower()
     # Do not block study material requests, uploaded document/circular queries, or form-extension asks
@@ -719,28 +938,15 @@ def _is_exam_or_result_date_query(text: str) -> bool:
         return False
     return any(w in q for w in (
         'exam date', 'exam dates', 'exams date', 'next exam', 'exam schedule',
-        'date sheet', 'datesheet', 'timetable', 'time table',
+        'date sheet', 'datesheet', 'date sheets', 'datesheets', 'timetable', 'time table',
         'practical date', 'viva date', 'result date', 'results date',
         'exam result', 'exam results', 'results coming', 'back paper',
     )) or bool(re.search(r'\bwhen\b.*\b(exam|exams|practical|viva|result|results)\b', q))
 
 
 def _extract_course_and_sem_status(text: str) -> tuple:
-    q = text.lower()
-    course_terms = (
-        'btech', 'b.tech', 'bpharma', 'b.pharma', 'bpharm', 'b.pharm',
-        'bca', 'bba', 'mba', 'mca', 'bpes', 'b.p.e.s', 'diploma', 'polytechnic',
-        'bteup', 'ba', 'b.a', 'bsc', 'b.sc', 'bcom', 'b.com', 'llb', 'll.b',
-        'cse', 'mechanical', 'civil', 'ece', 'eee', 'it', 'pharmacy', 'agriculture', 'ag'
-    )
-    sem_terms = (
-        '1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th',
-        'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth',
-        'sem', 'semester', 'year', 'yr', 'odd', 'even', 'final'
-    )
-    has_course = any(re.search(r'(?<![a-z])' + re.escape(c) + r'(?![a-z])', q) for c in course_terms)
-    has_sem = any(re.search(r'(?<![a-z])' + re.escape(s) + r'(?![a-z])', q) for s in sem_terms) or bool(re.search(r'\b[1-8]\s*(?:sem|semester|st|nd|rd|th)\b', q))
-    return has_course, has_sem
+    info = analyze_statement_keywords(text)
+    return info['has_course'], info['has_sem']
 
 
 def _is_followup_message(message: str, has_current_history: bool = False) -> bool:
@@ -798,23 +1004,38 @@ def chat_response(message: str, session_id: str = 'default') -> tuple:
     except Exception:
         pass
 
+    # Analyze the complete current statement by breaking it into normalized keywords
+    stmt_msg = analyze_statement_keywords(message)
+    stmt_session = stmt_msg if (stmt_msg['has_course'] and stmt_msg['has_sem']) else analyze_statement_keywords(f"{current_session_text}\n{message}".strip())
+
     if not small_talk and _is_exam_or_result_date_query(message):
-        combined_text = f"{current_session_text}\n{message}"
-        has_course, has_sem = _extract_course_and_sem_status(combined_text)
-        if not (has_course and has_sem):
-            reply = _build_course_sem_prompt(message, has_course, has_sem)
+        if not (stmt_session['has_course'] and stmt_session['has_sem']):
+            reply = _build_course_sem_prompt(message, stmt_session['has_course'], stmt_session['has_sem'])
             meta = save_chat_turn(session_id, message, reply)
             return reply, meta
 
     # Combine short course/sem reply with recent CURRENT-session intent for better retrieval (never cross-session)
     has_curr_history = bool(current_session_text.strip())
     is_followup = _is_followup_message(message, has_current_history=has_curr_history)
-    search_query = message
+    stmt_active = stmt_msg
     if is_followup and history_context:
         curr_block = history_context.split('Relevant past archived session')[0]
         last_q = re.findall(r'- Student asked:\s*(.+)', curr_block)
         if last_q:
-            search_query = f"{last_q[-1]} {message}"
+            stmt_active = analyze_statement_keywords(f"{last_q[-1]} {message}")
+
+    search_query = stmt_active['expanded_query']
+
+    analysis_parts = []
+    if stmt_active['courses']:
+        analysis_parts.append(f"Course/Branch: {', '.join(stmt_active['courses'])}")
+    if stmt_active['sems']:
+        analysis_parts.append(f"Semester/Year: {', '.join(stmt_active['sems'])}")
+    if stmt_active['intents']:
+        analysis_parts.append(f"Detected Intents: {', '.join(stmt_active['intents'])}")
+    if stmt_active['tokens']:
+        analysis_parts.append(f"Statement Keywords: {', '.join(stmt_active['tokens'][:18])}")
+    analysis_summary = '\n'.join(analysis_parts)
 
     # Fast zero-cost FAQ cache for standalone factual questions (bypassed for follow-ups or small talk)
     if not small_talk and not is_followup:
@@ -833,7 +1054,9 @@ def chat_response(message: str, session_id: str = 'default') -> tuple:
                 relevant = search_relevant_notices(search_query, top_k=6)
                 context = build_context(relevant)
 
-            response = generate_gemini_response(message, context, history_context=history_context)
+            response = generate_gemini_response(
+                message, context, history_context=history_context, analysis_summary=analysis_summary
+            )
             if response:
                 if not small_talk and not is_followup:
                     save_faq_cache(search_query, response)
@@ -919,8 +1142,9 @@ def generate_local_response(message: str, relevant_notices: list) -> str:
             return format_notices(matched_uploaded, 'matching uploaded official documents & datasheets')
 
     # Exam/practical/result queries
-    if any(w in msg_lower for w in ['exam', 'schedule', 'result', 'admit card', 'test', 'date sheet', 'time table', 'practical', 'viva', 'form', 'aktu', 'bteup', 'msu', '2027', 'bpharm', 'pharma']):
-        if 'aktu' in msg_lower and 'msu' not in msg_lower:
+    is_previous_ask = any(w in msg_lower for w in ('previous', 'past', 'old', 'archive', '2024', '2025'))
+    if any(w in msg_lower for w in ['exam', 'schedule', 'result', 'admit card', 'test', 'date sheet', 'datesheet', 'time table', 'practical', 'viva', 'form', 'aktu', 'bteup', 'msu', '2027', 'bpharm', 'pharma', 'btech']):
+        if not is_previous_ask and 'aktu' in msg_lower and 'msu' not in msg_lower:
             return (
                 "### 📋 AKTU Examination & Form Status (B.Tech, B.Pharm & Carry-Over)\n\n"
                 "**Important Advisory:** AKTU Odd Semester (2026–27) exam dates are YET TO BE DECLARED, and **exam forms are STILL OPEN** (extended until **December 11, 2026** via the Samarth Portal for 1st-year & lateral-entry students). Any student who has not yet filled their respective exam form (B.Tech, B.Pharm, etc.) should fill it immediately.\n\n"
@@ -931,7 +1155,7 @@ def generate_local_response(message: str, relevant_notices: list) -> str:
                 "- **Official AKTU Portal:** [AKTU Official Circulars](https://aktu.ac.in/)\n"
                 "- **Academic Calendar PDF:** [AKTU Calendar 2026–27](https://recb.ac.in/News_content/25421notice_07142026.pdf)"
             )
-        if 'msu' in msg_lower and 'aktu' not in msg_lower:
+        if not is_previous_ask and 'msu' in msg_lower and 'aktu' not in msg_lower:
             return (
                 "### 🏛️ Maa Shakumbhari University (MSU), Saharanpur — Exam Schedule\n\n"
                 "**Status:** MSU Odd Semester (2026–27) exam dates are ALREADY DECLARED, with 1st-semester exams starting **December 12, 2026**.\n\n"
