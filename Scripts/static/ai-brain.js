@@ -96,15 +96,22 @@
     return { shell, links, rings, spokes, core };
   }
 
-  function makeSprite(hue) {
+  function makeSprite(hue, isLight) {
     const c = document.createElement('canvas');
     c.width = c.height = 64;
     const g = c.getContext('2d');
     const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
-    grad.addColorStop(0, `hsla(${hue}, 100%, 88%, 1)`);
-    grad.addColorStop(0.2, `hsla(${hue}, 100%, 62%, 0.85)`);
-    grad.addColorStop(0.55, `hsla(${hue}, 100%, 48%, 0.25)`);
-    grad.addColorStop(1, `hsla(${hue}, 100%, 40%, 0)`);
+    if (isLight) {
+      grad.addColorStop(0, `hsla(${hue}, 95%, 64%, 1)`);
+      grad.addColorStop(0.24, `hsla(${hue}, 92%, 50%, 0.85)`);
+      grad.addColorStop(0.58, `hsla(${hue}, 88%, 42%, 0.28)`);
+      grad.addColorStop(1, `hsla(${hue}, 85%, 38%, 0)`);
+    } else {
+      grad.addColorStop(0, `hsla(${hue}, 100%, 88%, 1)`);
+      grad.addColorStop(0.2, `hsla(${hue}, 100%, 62%, 0.85)`);
+      grad.addColorStop(0.55, `hsla(${hue}, 100%, 48%, 0.25)`);
+      grad.addColorStop(1, `hsla(${hue}, 100%, 40%, 0)`);
+    }
     g.fillStyle = grad;
     g.fillRect(0, 0, 64, 64);
     return c;
@@ -119,13 +126,14 @@
 
     const canvas = document.createElement('canvas');
     canvas.setAttribute('aria-hidden', 'true');
-    canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;border-radius:50%;';
+    canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;';
     container.innerHTML = '';
     container.appendChild(canvas);
 
     const ctx = canvas.getContext('2d');
     const scene = buildScene(density);
-    let sprite = makeSprite(hue);
+    let lastLight = document.documentElement.getAttribute('data-theme') !== 'dark';
+    let sprite = makeSprite(hue, lastLight);
     const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const speedScale = reduced ? 0.25 : 1;
 
@@ -194,23 +202,35 @@
       const cyw = Math.cos(ay), syw = Math.sin(ay);
       const cxw = Math.cos(ax), sxw = Math.sin(ax);
 
+      const isLight = document.documentElement.getAttribute('data-theme') !== 'dark';
+      if (isLight !== lastLight) {
+        lastLight = isLight;
+        sprite = makeSprite(hue, isLight);
+      }
+
       ctx.globalCompositeOperation = 'destination-out';
       ctx.globalAlpha = 1;
-      ctx.fillStyle = 'rgba(0,0,0,0.3)';
+      ctx.fillStyle = 'rgba(0,0,0,0.34)';
       ctx.fillRect(0, 0, w, h);
-      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalCompositeOperation = isLight ? 'source-over' : 'lighter';
 
       const breathe = 1 + Math.sin(time * 2.2) * 0.04 * th;
-      const halo = ctx.createRadialGradient(cx, cy, R * 0.1, cx, cy, R * 1.5 * breathe);
-      halo.addColorStop(0, `hsla(${hue},100%,55%,${0.12 + 0.16 * th})`);
-      halo.addColorStop(0.6, `hsla(${hue},100%,45%,${0.04 + 0.05 * th})`);
-      halo.addColorStop(1, `hsla(${hue},100%,40%,0)`);
+      const halo = ctx.createRadialGradient(cx, cy, R * 0.1, cx, cy, R * 1.45 * breathe);
+      if (isLight) {
+        halo.addColorStop(0, `hsla(${hue}, 88%, 52%, ${0.14 + 0.12 * th})`);
+        halo.addColorStop(0.55, `hsla(${hue}, 78%, 48%, ${0.06 + 0.05 * th})`);
+        halo.addColorStop(1, `hsla(${hue}, 70%, 45%, 0)`);
+      } else {
+        halo.addColorStop(0, `hsla(${hue},100%,55%,${0.12 + 0.16 * th})`);
+        halo.addColorStop(0.6, `hsla(${hue},100%,45%,${0.04 + 0.05 * th})`);
+        halo.addColorStop(1, `hsla(${hue},100%,40%,0)`);
+      }
       ctx.globalAlpha = 1;
       ctx.fillStyle = halo;
       ctx.fillRect(0, 0, w, h);
 
-      ctx.lineWidth = 0.6;
-      ctx.strokeStyle = `hsla(${hue},100%,60%,${0.1 + 0.1 * th})`;
+      ctx.lineWidth = isLight ? 0.7 : 0.6;
+      ctx.strokeStyle = isLight ? `hsla(${hue},85%,42%,${0.18 + 0.12 * th})` : `hsla(${hue},100%,60%,${0.1 + 0.1 * th})`;
       ctx.globalAlpha = 1;
       ctx.beginPath();
       for (const l of scene.links) {
@@ -227,7 +247,9 @@
       ctx.lineWidth = 1;
       for (const sp of scene.spokes) {
         const flick = 0.45 + 0.55 * Math.sin(time * (1.5 + th * 2) + sp.phase);
-        ctx.strokeStyle = `hsla(${hue},100%,62%,${(0.12 + 0.2 * th) * Math.max(0.15, flick)})`;
+        ctx.strokeStyle = isLight
+          ? `hsla(${hue},90%,44%,${(0.18 + 0.24 * th) * Math.max(0.2, flick)})`
+          : `hsla(${hue},100%,62%,${(0.12 + 0.2 * th) * Math.max(0.15, flick)})`;
         ctx.beginPath();
         sp.pts.forEach((p, i) => {
           rot(p.x, p.y, p.z, cyw, syw, cxw, sxw);
@@ -250,7 +272,7 @@
         const ctz = Math.cos(ring.tz), stz = Math.sin(ring.tz);
         const ctx2 = Math.cos(ring.tx), stx = Math.sin(ring.tx);
         const spin = time * ring.speed * (0.6 + th);
-        ctx.strokeStyle = `hsla(${hue},100%,60%,${0.1 + 0.1 * th})`;
+        ctx.strokeStyle = isLight ? `hsla(${hue},85%,42%,${0.18 + 0.14 * th})` : `hsla(${hue},100%,60%,${0.1 + 0.1 * th})`;
         ctx.lineWidth = 0.8;
         ctx.beginPath();
         let pen = false;
@@ -308,7 +330,9 @@
       ctx.globalAlpha = 1;
       for (let k = 0; k < 3; k++) {
         const rr = R * (0.15 + k * 0.075) * pulse;
-        ctx.strokeStyle = `hsla(${hue},100%,${70 - k * 6}%,${0.4 + 0.3 * th})`;
+        ctx.strokeStyle = isLight
+          ? `hsla(${hue},92%,${48 - k * 5}%,${0.45 + 0.3 * th})`
+          : `hsla(${hue},100%,${70 - k * 6}%,${0.4 + 0.3 * th})`;
         ctx.lineWidth = 1.2;
         ctx.setLineDash([5 + k * 9, 4 + k * 7]);
         ctx.lineDashOffset = -time * (24 + k * 16) * (k % 2 ? 1 : -1);
@@ -326,7 +350,7 @@
     return {
       setHue(nextHue) {
         hue = nextHue;
-        sprite = makeSprite(hue);
+        sprite = makeSprite(hue, lastLight);
       },
       setThinking(val) {
         thinking = !!val;
